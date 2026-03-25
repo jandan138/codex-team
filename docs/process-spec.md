@@ -108,3 +108,22 @@ Phase 3 adds persisted run lifecycle operations:
 3. `replan` creates a new plan version derived from a prior run and records the parent run id
 4. resumed and replanned runs must preserve parent linkage in run metadata
 5. explicit replanning reasons must be recorded
+
+## Phase-4 observability behavior
+
+Phase 4 adds persisted run observability:
+
+1. `status --latest` resolves the newest run for a repository profile
+2. `watch` polls persisted run state until the run finishes or the caller stops watching
+3. `logs` reads persisted event logs or worker-specific artifacts
+4. running runs should expose incremental state through `summary.json`, not only final state
+5. worker-specific logs should be addressable by `stage` and `worker` identifiers
+
+## Real backend verification rule
+
+Before treating a new runtime phase as usable, run at least one small real `codex` backend
+verification against a read-only or low-risk task and confirm:
+
+1. the worker process exits successfully
+2. the final worker message is persisted
+3. `status` and `logs` can read the resulting run artifacts

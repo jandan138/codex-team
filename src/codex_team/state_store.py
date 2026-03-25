@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable, List, Optional
 from uuid import uuid4
 
 
@@ -62,6 +62,17 @@ def append_event(path: Path, event_type: str, payload: Optional[Dict[str, object
 
 def write_worker_record(path: Path, payload: Dict[str, object]) -> None:
     write_json(path, payload)
+
+
+def read_events(path: Path) -> List[Dict[str, object]]:
+    if not path.exists():
+        return []
+    records = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        records.append(json.loads(line))
+    return records
 
 
 def find_run_dir(state_root: Path, run_id: str) -> Optional[Path]:

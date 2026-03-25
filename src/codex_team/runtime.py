@@ -75,6 +75,19 @@ class SupervisorRuntime:
         trigger_reason: str = "",
     ) -> RunResult:
         run_paths = create_run_paths(self._state_root, plan.repo_slug, plan.workflow)
+        base_summary = {
+            "run_id": run_paths.run_id,
+            "repo_slug": plan.repo_slug,
+            "workflow": plan.workflow,
+            "mode": plan.mode,
+            "backend": self._backend.name,
+            "run_dir": str(run_paths.root),
+            "parent_run_id": parent_run_id,
+            "plan_version": plan_version,
+            "start_stage_index": start_stage_index,
+            "trigger": trigger,
+            "trigger_reason": trigger_reason,
+        }
         write_json(
             run_paths.plan_path,
             {
@@ -89,6 +102,17 @@ class SupervisorRuntime:
                 "trigger": trigger,
                 "trigger_reason": trigger_reason,
                 "plan": plan_to_dict(plan),
+            },
+        )
+        write_json(
+            run_paths.summary_path,
+            {
+                **base_summary,
+                "status": "running",
+                "stage_results": [],
+                "replan_required": False,
+                "active_stage_id": "",
+                "active_stage_execution": "",
             },
         )
         append_event(
@@ -114,8 +138,32 @@ class SupervisorRuntime:
         for stage_index, stage in enumerate(plan.stages):
             if stage_index < start_stage_index:
                 continue
+            pre_stage_status = "waiting_barrier" if stage.execution == "parallel" else "running"
+            write_json(
+                run_paths.summary_path,
+                {
+                    **base_summary,
+                    "status": pre_stage_status,
+                    "stage_results": [item.to_dict() for item in stage_results],
+                    "replan_required": False,
+                    "active_stage_id": stage.stage_id,
+                    "active_stage_execution": stage.execution,
+                },
+            )
             stage_result = self._execute_stage(run_paths, task, plan, profile, stage)
             stage_results.append(stage_result)
+            interim_status = "failed" if stage_result.status != "completed" else "running"
+            write_json(
+                run_paths.summary_path,
+                {
+                    **base_summary,
+                    "status": interim_status,
+                    "stage_results": [item.to_dict() for item in stage_results],
+                    "replan_required": stage_result.status != "completed",
+                    "active_stage_id": "" if stage_result.status != "completed" else stage.stage_id,
+                    "active_stage_execution": "" if stage_result.status != "completed" else stage.execution,
+                },
+            )
             if stage_result.status != "completed":
                 run_status = "failed"
                 replan_required = True
@@ -153,7 +201,14 @@ class SupervisorRuntime:
                 "replan_required": replan_required,
             },
         )
-        write_json(run_paths.summary_path, result.to_dict())
+        write_json(
+            run_paths.summary_path,
+            {
+                **result.to_dict(),
+                "active_stage_id": "",
+                "active_stage_execution": "",
+            },
+        )
         return result
 
     def _execute_stage(
@@ -264,6 +319,7 @@ class SupervisorRuntime:
             run_id=run_paths.run_id,
             repo_root=profile.repo_root,
             profile_path=profile.profile_path,
+            default_profile_path=profile.default_profile_path,
             task=task,
             workflow=plan.workflow,
             plan=plan,

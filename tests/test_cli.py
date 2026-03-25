@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 from codex_team.contracts import Plan, Stage, WorkerSpec
@@ -138,6 +140,183 @@ class CliTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0)
             self.assertIn(f"Run ID: {result.run_id}", completed.stdout)
             self.assertIn("Status: completed", completed.stdout)
+
+    def test_status_latest_reads_latest_run_for_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            state_root = Path(temp_dir) / "state"
+            profile = resolve_profile(repo_root)
+            result = SupervisorRuntime(
+                backend=ScriptedWorkerBackend({}),
+                state_root=state_root,
+            ).execute(
+                task="agent team 做个功能",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = "/home/zhuzihou/dev/codex-team/src"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "status",
+                    "--latest",
+                    "--repo",
+                    str(repo_root),
+                    "--state-dir",
+                    str(state_root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 0)
+            self.assertIn(f"Run ID: {result.run_id}", completed.stdout)
+
+    def test_watch_command_observes_running_run(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            state_root = Path(temp_dir) / "state"
+            profile = resolve_profile(repo_root)
+            plan = Plan(
+                mode="team",
+                reason="test",
+                workflow="feature",
+                repo_slug=profile.repo_slug,
+                stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                wait_strategy="patient barrier wait",
+                replanning_rule="lead only",
+            )
+
+            def run_supervisor() -> None:
+                SupervisorRuntime(
+                    backend=ScriptedWorkerBackend(
+                        {("implement", "worker-a"): ScriptedOutcome(delay_seconds=0.4, summary="done")}
+                    ),
+                    state_root=state_root,
+                ).execute(
+                    task="agent team watch me",
+                    plan=plan,
+                    profile=profile,
+                )
+
+            thread = threading.Thread(target=run_supervisor)
+            thread.start()
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                repo_state_dir = state_root / profile.repo_slug
+                if repo_state_dir.exists() and any(repo_state_dir.iterdir()):
+                    break
+                time.sleep(0.02)
+            env = dict(os.environ)
+            env["PYTHONPATH"] = "/home/zhuzihou/dev/codex-team/src"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "watch",
+                    "--latest",
+                    "--repo",
+                    str(repo_root),
+                    "--state-dir",
+                    str(state_root),
+                    "--interval",
+                    "0.05",
+                    "--iterations",
+                    "2",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            thread.join(timeout=3.0)
+            self.assertEqual(completed.returncode, 0)
+            self.assertIn("Run ID:", completed.stdout)
+            self.assertTrue("Status: running" in completed.stdout or "Status: completed" in completed.stdout)
+
+    def test_logs_command_reads_events_and_worker_message(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            state_root = Path(temp_dir) / "state"
+            profile = resolve_profile(repo_root)
+            result = SupervisorRuntime(
+                backend=ScriptedWorkerBackend(
+                    {("implement", "worker-a"): ScriptedOutcome(summary="worker message")}
+                ),
+                state_root=state_root,
+            ).execute(
+                task="agent team 记录日志",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = "/home/zhuzihou/dev/codex-team/src"
+            events = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "logs",
+                    "--state-dir",
+                    str(state_root),
+                    result.run_id,
+                    "--kind",
+                    "events",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            message = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "logs",
+                    "--state-dir",
+                    str(state_root),
+                    result.run_id,
+                    "--kind",
+                    "message",
+                    "--stage",
+                    "implement",
+                    "--worker",
+                    "worker-a",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(events.returncode, 0)
+            self.assertIn("run_started", events.stdout)
+            self.assertEqual(message.returncode, 0)
+            self.assertIn("worker message", message.stdout)
 
     def test_resume_command_uses_failed_run(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Iterable, Optional
 
 from .classifier import classify_task
 from .contracts import Plan, plan_from_dict
@@ -14,6 +14,7 @@ from .state_store import (
     find_run_dir,
     load_run_plan_record,
     load_run_summary,
+    read_events,
 )
 from .worker import WorkerBackend
 
@@ -75,6 +76,9 @@ def render_status(loaded: LoadedRun) -> str:
     lines.append(f"Plan version: {loaded.summary.get('plan_version', 1)}")
     lines.append(f"Start stage index: {loaded.summary.get('start_stage_index', 0)}")
     lines.append(f"Replan required: {'yes' if loaded.summary.get('replan_required') else 'no'}")
+    active_stage_id = loaded.summary.get("active_stage_id", "")
+    if active_stage_id:
+        lines.append(f"Active stage: {active_stage_id} [{loaded.summary.get('active_stage_execution', '')}]")
     stage_results = loaded.summary.get("stage_results", [])
     if stage_results:
         lines.append("Stages:")
@@ -82,6 +86,21 @@ def render_status(loaded: LoadedRun) -> str:
             roles = ",".join(result["role"] for result in stage.get("worker_results", []))
             lines.append(f"- {stage['stage_id']}: {stage['status']} ({roles})")
     return "\n".join(lines)
+
+
+def resolve_loaded_run(
+    state_root: Path,
+    run_id: Optional[str] = None,
+    repo_root: Optional[Path] = None,
+    latest: bool = False,
+) -> LoadedRun:
+    if latest:
+        if repo_root is None:
+            raise ValueError("repo_root is required when latest=True")
+        return load_latest_run(state_root, repo_root)
+    if not run_id:
+        raise ValueError("run_id is required when latest=False")
+    return load_run(state_root, run_id)
 
 
 def compute_resume_stage_index(loaded: LoadedRun) -> Optional[int]:
@@ -150,3 +169,57 @@ def render_resume_preview(loaded: LoadedRun, start_stage_index: int) -> str:
     )
     lines = [render_preview(plan), f"Resume from stage index: {start_stage_index}"]
     return "\n".join(lines)
+
+
+def render_events_log(loaded: LoadedRun, tail: int = 0) -> str:
+    events = read_events(loaded.run_dir / "events.jsonl")
+    if tail > 0:
+        events = events[-tail:]
+    return "\n".join(
+        "{ts} {type} {payload}".format(
+            ts=event.get("ts", ""),
+            type=event.get("type", ""),
+            payload=event.get("payload", {}),
+        )
+        for event in events
+    )
+
+
+def render_worker_log(
+    loaded: LoadedRun,
+    stage_id: Optional[str] = None,
+    role: Optional[str] = None,
+    kind: str = "message",
+) -> str:
+    worker_dir = resolve_worker_dir(loaded, stage_id=stage_id, role=role)
+    name_map = {
+        "stdout": "stdout.log",
+        "stderr": "stderr.log",
+        "message": "last_message.txt",
+        "result": "result.json",
+    }
+    path = worker_dir / name_map[kind]
+    if not path.exists():
+        raise FileNotFoundError(f"No {kind} log found at {path}")
+    return path.read_text(encoding="utf-8").rstrip()
+
+
+def resolve_worker_dir(loaded: LoadedRun, stage_id: Optional[str], role: Optional[str]) -> Path:
+    worker_dirs = sorted(path for path in (loaded.run_dir / "workers").glob("*") if path.is_dir())
+    if stage_id and role:
+        candidate = loaded.run_dir / "workers" / f"{stage_id}__{role}"
+        if candidate.exists():
+            return candidate
+        raise FileNotFoundError(f"No worker directory found for stage `{stage_id}` and role `{role}`")
+
+    if len(worker_dirs) == 1:
+        return worker_dirs[0]
+
+    candidates = worker_dirs
+    if stage_id:
+        candidates = [path for path in candidates if path.name.startswith(f"{stage_id}__")]
+    if role:
+        candidates = [path for path in candidates if path.name.endswith(f"__{role}")]
+    if len(candidates) == 1:
+        return candidates[0]
+    raise ValueError("Ambiguous worker selection; specify both --stage and --worker")

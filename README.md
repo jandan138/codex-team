@@ -7,7 +7,7 @@ target repository and without replacing the native `codex` command.
 
 ## Current scope
 
-This repository currently implements the process specification layer and the phase-2
+This repository currently implements the process specification layer and the phase-4
 supervisor runtime:
 
 - a standalone `codex-team` launcher skeleton
@@ -17,6 +17,8 @@ supervisor runtime:
 - stage-graph execution with serial and parallel stages
 - barrier waiting with persistent run artifacts
 - pluggable worker backends (`dry-run`, `codex`, and test-only scripted backend)
+- persisted lifecycle commands: `status`, `resume`, `replan`
+- observability commands: `status --latest`, `watch`, and `logs`
 - default policies for mode selection, waiting, replanning, and write ownership
 - a project-specific profile for `AutoFigure-Edit`
 
@@ -57,7 +59,7 @@ To inspect which profile would be used:
 codex-team --profile-info --repo /home/zhuzihou/dev/AutoFigure-Edit
 ```
 
-To run the phase-2 test suite:
+To run the full automated test suite:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
@@ -74,6 +76,39 @@ codex-team replan <run_id> "new task"
 ```
 
 These commands operate on run artifacts stored under the configured state directory.
+
+## Phase-4 observability commands
+
+Phase 4 adds inspection commands for in-progress and completed runs:
+
+```bash
+codex-team status --latest --repo /home/zhuzihou/dev/AutoFigure-Edit
+codex-team watch --latest --repo /home/zhuzihou/dev/AutoFigure-Edit --show-events
+codex-team logs <run_id> --kind events
+codex-team logs <run_id> --kind message --stage implement --worker implementation-engineer
+```
+
+`watch` polls persisted run state and exits when the run reaches `completed` or `failed`,
+or when its timeout/iteration limit is reached.
+
+## Real backend verification
+
+For a small real end-to-end validation against native `codex`, use a tiny read-only task first:
+
+```bash
+codex-team run \
+  --backend codex \
+  --state-dir /tmp/codex-team-state \
+  --repo /home/zhuzihou/dev/codex-team \
+  "看一下当前仓库是否存在 tests 目录，只用一句话回答"
+```
+
+Then inspect the resulting run:
+
+```bash
+codex-team status --latest --repo /home/zhuzihou/dev/codex-team --state-dir /tmp/codex-team-state
+codex-team logs --latest --repo /home/zhuzihou/dev/codex-team --state-dir /tmp/codex-team-state --kind message
+```
 
 ## Documents
 

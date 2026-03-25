@@ -18,6 +18,7 @@ class WorkerRequest:
     run_id: str
     repo_root: Path
     profile_path: Path
+    default_profile_path: Path
     task: str
     workflow: str
     plan: Plan
@@ -188,7 +189,11 @@ class CodexExecWorkerBackend:
 
 
 def build_worker_prompt(request: WorkerRequest) -> str:
-    role_contract = _read_role_contract(request.profile_path, request.worker.role)
+    role_contract = _read_role_contract(
+        request.profile_path,
+        request.default_profile_path,
+        request.worker.role,
+    )
     plan_preview = " -> ".join(
         "{stage}[{execution}:{roles}]".format(
             stage=stage.stage_id,
@@ -232,10 +237,10 @@ def build_worker_prompt(request: WorkerRequest) -> str:
     return "\n".join(lines)
 
 
-def _read_role_contract(profile_path: Path, role: str) -> str:
+def _read_role_contract(profile_path: Path, default_profile_path: Path, role: str) -> str:
     agent_path = profile_path / "agents" / f"{role}.md"
     if not agent_path.exists():
-        default_path = profile_path.parent.parent / "default" / ".codex" / "agents" / f"{role}.md"
+        default_path = default_profile_path / "agents" / f"{role}.md"
         if default_path.exists():
             return default_path.read_text(encoding="utf-8")
         return f"# {role}\n\nNo role contract file found.\n"
@@ -246,4 +251,3 @@ def _format_scope(items: Sequence[str], default: str) -> str:
     if not items:
         return default
     return "\n".join(f"- {item}" for item in items)
-

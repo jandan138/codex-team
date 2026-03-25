@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import sys
+import time
 
 from .classifier import classify_task
 from .planner import build_plan, render_preview
@@ -12,9 +13,12 @@ from .run_ops import (
     compute_resume_stage_index,
     load_latest_run,
     load_run,
+    render_events_log,
+    render_worker_log,
     render_resume_preview,
     render_status,
     replan_run,
+    resolve_loaded_run,
     resume_run,
 )
 from .runtime import SupervisorRuntime
@@ -89,6 +93,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory for codex-team runtime state",
     )
 
+    watch_parser = subparsers.add_parser("watch", help="Watch a run until completion or timeout")
+    watch_parser.add_argument("run_id", nargs="?", help="Run ID to watch")
+    watch_parser.add_argument("--latest", action="store_true", help="Watch the latest run for a repo")
+    watch_parser.add_argument("--repo", default=os.getcwd(), help="Repository root used with --latest")
+    watch_parser.add_argument(
+        "--state-dir",
+        default=str(default_state_root()),
+        help="Directory for codex-team runtime state",
+    )
+    watch_parser.add_argument("--interval", type=float, default=1.0, help="Polling interval in seconds")
+    watch_parser.add_argument("--timeout", type=float, default=30.0, help="Maximum watch duration in seconds")
+    watch_parser.add_argument(
+        "--iterations",
+        type=int,
+        default=0,
+        help="Maximum number of polling iterations; 0 means unlimited until timeout/final status",
+    )
+    watch_parser.add_argument(
+        "--show-events",
+        action="store_true",
+        help="Also print newly appended event lines while watching",
+    )
+
+    logs_parser = subparsers.add_parser("logs", help="Read persisted run logs")
+    logs_parser.add_argument("run_id", nargs="?", help="Run ID to inspect")
+    logs_parser.add_argument("--latest", action="store_true", help="Read logs from the latest run for a repo")
+    logs_parser.add_argument("--repo", default=os.getcwd(), help="Repository root used with --latest")
+    logs_parser.add_argument(
+        "--state-dir",
+        default=str(default_state_root()),
+        help="Directory for codex-team runtime state",
+    )
+    logs_parser.add_argument(
+        "--kind",
+        choices=("events", "message", "stdout", "stderr", "result"),
+        default="events",
+        help="Log kind to print",
+    )
+    logs_parser.add_argument("--stage", default="", help="Stage id when selecting a worker log")
+    logs_parser.add_argument("--worker", default="", help="Worker role when selecting a worker log")
+    logs_parser.add_argument("--tail", type=int, default=0, help="Tail the last N events when kind=events")
+
     resume_parser = subparsers.add_parser("resume", help="Resume a failed or partial run")
     resume_parser.add_argument("run_id", help="Run ID to resume")
     add_backend_args(resume_parser)
@@ -103,7 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def normalize_argv(argv: list[str]) -> list[str]:
-    commands = {"run", "status", "resume", "replan"}
+    commands = {"run", "status", "watch", "logs", "resume", "replan"}
     if not argv:
         return ["run"]
     if argv[0] in {"-h", "--help"}:
@@ -139,73 +185,136 @@ def print_run_result(result) -> None:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args(normalize_argv(sys.argv[1:]))
+    try:
+        if args.command == "status":
+            state_root = Path(args.state_dir)
+            if args.latest:
+                loaded = load_latest_run(state_root, Path(args.repo))
+            else:
+                if not args.run_id:
+                    parser.error("status requires a run_id or --latest")
+                loaded = load_run(state_root, args.run_id)
+            print(render_status(loaded))
+            return 0
 
-    if args.command == "status":
-        state_root = Path(args.state_dir)
-        if args.latest:
-            loaded = load_latest_run(state_root, Path(args.repo))
-        else:
-            if not args.run_id:
-                parser.error("status requires a run_id or --latest")
+        if args.command == "watch":
+            state_root = Path(args.state_dir)
+            started = time.monotonic()
+            iteration = 0
+            last_status_block = ""
+            last_event_count = 0
+            while True:
+                loaded = resolve_loaded_run(
+                    state_root=state_root,
+                    run_id=args.run_id,
+                    repo_root=Path(args.repo),
+                    latest=args.latest,
+                )
+                status_block = render_status(loaded)
+                if status_block != last_status_block:
+                    if last_status_block:
+                        print("")
+                    print(status_block)
+                    last_status_block = status_block
+                if args.show_events:
+                    events = render_events_log(loaded).splitlines()
+                    new_events = events[last_event_count:]
+                    if new_events:
+                        if status_block == last_status_block:
+                            print("")
+                        print("Events:")
+                        for line in new_events:
+                            print(line)
+                        last_event_count = len(events)
+                current_status = loaded.summary.get("status", "")
+                iteration += 1
+                if current_status in {"completed", "failed"}:
+                    return 0
+                if args.iterations and iteration >= args.iterations:
+                    return 0
+                if time.monotonic() - started >= args.timeout:
+                    return 0
+                time.sleep(args.interval)
+
+        if args.command == "logs":
+            state_root = Path(args.state_dir)
+            loaded = resolve_loaded_run(
+                state_root=state_root,
+                run_id=args.run_id,
+                repo_root=Path(args.repo),
+                latest=args.latest,
+            )
+            if args.kind == "events":
+                print(render_events_log(loaded, tail=args.tail))
+            else:
+                print(
+                    render_worker_log(
+                        loaded,
+                        stage_id=args.stage or None,
+                        role=args.worker or None,
+                        kind=args.kind,
+                    )
+                )
+            return 0
+
+        if args.command == "resume":
+            state_root = Path(args.state_dir)
             loaded = load_run(state_root, args.run_id)
-        print(render_status(loaded))
-        return 0
-
-    if args.command == "resume":
-        state_root = Path(args.state_dir)
-        loaded = load_run(state_root, args.run_id)
-        start_stage_index = compute_resume_stage_index(loaded)
-        if start_stage_index is None:
-            print(f"Run `{args.run_id}` is already complete; nothing to resume.")
+            start_stage_index = compute_resume_stage_index(loaded)
+            if start_stage_index is None:
+                print(f"Run `{args.run_id}` is already complete; nothing to resume.")
+                return 0
+            print(render_resume_preview(loaded, start_stage_index))
+            result = resume_run(state_root=state_root, backend=build_backend(args), run_id=args.run_id)
+            if result is None:
+                print(f"Run `{args.run_id}` is already complete; nothing to resume.")
+                return 0
+            print_run_result(result)
             return 0
-        print(render_resume_preview(loaded, start_stage_index))
-        result = resume_run(state_root=state_root, backend=build_backend(args), run_id=args.run_id)
-        if result is None:
-            print(f"Run `{args.run_id}` is already complete; nothing to resume.")
-            return 0
-        print_run_result(result)
-        return 0
 
-    if args.command == "replan":
-        state_root = Path(args.state_dir)
-        loaded = load_run(state_root, args.run_id)
-        task = args.task or loaded.plan_record["task"]
-        classification = classify_task(task, repo_slug=loaded.plan.repo_slug, force_team=loaded.plan.mode == "team")
+        if args.command == "replan":
+            state_root = Path(args.state_dir)
+            loaded = load_run(state_root, args.run_id)
+            task = args.task or loaded.plan_record["task"]
+            classification = classify_task(task, repo_slug=loaded.plan.repo_slug, force_team=loaded.plan.mode == "team")
+            plan = build_plan(classification)
+            print(render_preview(plan))
+            result = replan_run(
+                state_root=state_root,
+                backend=build_backend(args),
+                run_id=args.run_id,
+                task_override=args.task,
+                reason=args.reason,
+            )
+            print_run_result(result)
+            return 0
+
+        profile = resolve_profile(args.repo)
+        if args.profile_info:
+            print(f"repo_root: {profile.repo_root}")
+            print(f"repo_slug: {profile.repo_slug}")
+            print(f"profile_name: {profile.profile_name}")
+            print(f"profile_path: {profile.profile_path}")
+            return 0
+
+        if not args.task:
+            parser.print_help()
+            return 1
+
+        classification = classify_task(args.task, repo_slug=profile.repo_slug, force_team=args.force_team)
         plan = build_plan(classification)
         print(render_preview(plan))
-        result = replan_run(
-            state_root=state_root,
-            backend=build_backend(args),
-            run_id=args.run_id,
-            task_override=args.task,
-            reason=args.reason,
-        )
+
+        if args.plan_only:
+            return 0
+
+        runtime = SupervisorRuntime(backend=build_backend(args), state_root=Path(args.state_dir))
+        result = runtime.execute(task=args.task, plan=plan, profile=profile)
         print_run_result(result)
         return 0
-
-    profile = resolve_profile(args.repo)
-    if args.profile_info:
-        print(f"repo_root: {profile.repo_root}")
-        print(f"repo_slug: {profile.repo_slug}")
-        print(f"profile_name: {profile.profile_name}")
-        print(f"profile_path: {profile.profile_path}")
-        return 0
-
-    if not args.task:
-        parser.print_help()
+    except (FileNotFoundError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
         return 1
-
-    classification = classify_task(args.task, repo_slug=profile.repo_slug, force_team=args.force_team)
-    plan = build_plan(classification)
-    print(render_preview(plan))
-
-    if args.plan_only:
-        return 0
-
-    runtime = SupervisorRuntime(backend=build_backend(args), state_root=Path(args.state_dir))
-    result = runtime.execute(task=args.task, plan=plan, profile=profile)
-    print_run_result(result)
-    return 0
 
 
 if __name__ == "__main__":
