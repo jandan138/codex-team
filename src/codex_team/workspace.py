@@ -19,6 +19,7 @@ def select_workspace(
     role: str,
     isolation_mode: str,
     plan_mode: str,
+    attempt_index: int = 0,
 ) -> WorkspaceSelection:
     if isolation_mode == "none":
         return WorkspaceSelection(root=repo_root, mode="source", note="isolation disabled")
@@ -29,7 +30,8 @@ def select_workspace(
     if _is_git_dirty(repo_root):
         return WorkspaceSelection(root=repo_root, mode="source", note="source repo is dirty; worktree fallback")
 
-    worktree_root = worktrees_root / f"{stage_id}__{role}"
+    suffix = f"__attempt{attempt_index + 1}" if attempt_index > 0 else ""
+    worktree_root = worktrees_root / f"{stage_id}__{role}{suffix}"
     completed = subprocess.run(
         ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_root), "HEAD"],
         capture_output=True,

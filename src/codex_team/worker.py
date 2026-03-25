@@ -10,6 +10,7 @@ import time
 from typing import Callable, Dict, Iterable, Optional, Protocol, Sequence, Tuple
 
 from .contracts import Plan, Stage, WorkerSpec
+from .recovery import stall_grace_window_seconds
 
 
 def _utcnow() -> str:
@@ -49,9 +50,24 @@ class WorkerResult:
     workspace_mode: str = ""
     workspace_note: str = ""
     error: str = ""
+    attempt_count: int = 1
+    retry_count: int = 0
+    health_state: str = ""
+    recovery_state: str = ""
+    last_progress_at: str = ""
+    last_liveness_at: str = ""
+    progress_age_seconds: float = -1.0
+    liveness_age_seconds: float = -1.0
+    heartbeat_path: str = ""
+    heartbeat_history_path: str = ""
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
+
+    def evolve(self, **updates) -> "WorkerResult":
+        payload = self.to_dict()
+        payload.update(updates)
+        return WorkerResult(**payload)
 
 
 class WorkerBackend(Protocol):
@@ -128,6 +144,9 @@ class ScriptedWorkerBackend:
         last_progress_at = start_monotonic
         last_liveness_at = start_monotonic
         last_progress_emit_at = start_monotonic
+        suspected_stall_at: Optional[float] = None
+        grace_window_seconds = stall_grace_window_seconds(heartbeat_interval_seconds) if heartbeat_callback else 0.0
+        liveness_seen = False
         while True:
             now = time.monotonic()
             elapsed = now - start_monotonic
@@ -142,6 +161,7 @@ class ScriptedWorkerBackend:
                     }
                 )
                 last_liveness_at = now
+                liveness_seen = True
             if (
                 heartbeat_callback
                 and outcome.progress_interval_seconds > 0
@@ -156,7 +176,44 @@ class ScriptedWorkerBackend:
                 )
                 last_progress_emit_at = now
                 last_progress_at = now
-            if stall_timeout_seconds and now - last_progress_at > stall_timeout_seconds:
+                suspected_stall_at = None
+            if stall_timeout_seconds and now - last_progress_at > stall_timeout_seconds and suspected_stall_at is None:
+                if not liveness_seen or grace_window_seconds <= 0:
+                    stalled_summary = (
+                        f"Scripted {request.worker.role} stalled after {stall_timeout_seconds:.2f}s "
+                        f"in stage `{request.stage.stage_id}`."
+                    )
+                    output_path = request.worker_output_dir / "last_message.txt"
+                    output_path.write_text(stalled_summary + "\n", encoding="utf-8")
+                    ended_at = _utcnow()
+                    return WorkerResult(
+                        stage_id=request.stage.stage_id,
+                        role=request.worker.role,
+                        status="stalled",
+                        summary=stalled_summary,
+                        started_at=started_at,
+                        ended_at=ended_at,
+                        output_message_path=str(output_path),
+                        workspace_root=str(request.workspace_root),
+                        workspace_mode=request.workspace_mode,
+                        workspace_note=request.workspace_note,
+                        error=f"stalled after {stall_timeout_seconds:.2f}s",
+                    )
+                suspected_stall_at = now
+                if heartbeat_callback:
+                    heartbeat_callback(
+                        {
+                            "kind": "suspected_stall",
+                            "elapsed_seconds": elapsed,
+                            "note": "scripted worker appears alive but made no progress",
+                        }
+                    )
+            if (
+                stall_timeout_seconds
+                and suspected_stall_at is not None
+                and now - suspected_stall_at > grace_window_seconds
+                and now - last_progress_at > stall_timeout_seconds
+            ):
                 stalled_summary = (
                     f"Scripted {request.worker.role} stalled after {stall_timeout_seconds:.2f}s "
                     f"in stage `{request.stage.stage_id}`."
@@ -243,6 +300,9 @@ class CodexExecWorkerBackend:
         start_monotonic = time.monotonic()
         last_progress_at = start_monotonic
         last_liveness_at = start_monotonic
+        suspected_stall_at: Optional[float] = None
+        grace_window_seconds = stall_grace_window_seconds(heartbeat_interval_seconds) if heartbeat_callback else 0.0
+        liveness_seen = False
 
         stdout_thread = threading.Thread(
             target=_stream_reader,
@@ -275,6 +335,7 @@ class CodexExecWorkerBackend:
                             stderr_bytes += len(chunk.encode("utf-8"))
                 if progress_seen:
                     last_progress_at = now
+                    suspected_stall_at = None
                     if heartbeat_callback:
                         heartbeat_callback(
                             {
@@ -296,7 +357,33 @@ class CodexExecWorkerBackend:
                         }
                     )
                     last_liveness_at = now
-                if stall_timeout_seconds and now - last_progress_at > stall_timeout_seconds:
+                    liveness_seen = True
+                if (
+                    stall_timeout_seconds
+                    and now - last_progress_at > stall_timeout_seconds
+                    and suspected_stall_at is None
+                ):
+                    if not liveness_seen or grace_window_seconds <= 0:
+                        process.kill()
+                        stalled = True
+                        break
+                    suspected_stall_at = now
+                    if heartbeat_callback:
+                        heartbeat_callback(
+                            {
+                                "kind": "suspected_stall",
+                                "elapsed_seconds": now - start_monotonic,
+                                "note": "worker process is alive but no progress has been observed",
+                                "stdout_bytes": stdout_bytes,
+                                "stderr_bytes": stderr_bytes,
+                            }
+                        )
+                if (
+                    stall_timeout_seconds
+                    and suspected_stall_at is not None
+                    and now - suspected_stall_at > grace_window_seconds
+                    and now - last_progress_at > stall_timeout_seconds
+                ):
                     process.kill()
                     stalled = True
                     break

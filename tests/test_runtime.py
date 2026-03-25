@@ -72,6 +72,67 @@ class ModifyingBackend:
         )
 
 
+class LineEditingBackend:
+    name = "line-edit"
+
+    def __init__(self, edits):
+        self._edits = edits
+
+    def run(self, request, stall_timeout_seconds=0.0, heartbeat_interval_seconds=5.0, heartbeat_callback=None):
+        relative_path, line_index, new_line = self._edits[(request.stage.stage_id, request.worker.role)]
+        target = request.workspace_root / relative_path
+        lines = target.read_text(encoding="utf-8").splitlines()
+        lines[line_index] = new_line
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return WorkerResult(
+            stage_id=request.stage.stage_id,
+            role=request.worker.role,
+            status="completed",
+            summary=f"edited {relative_path}:{line_index}",
+            started_at="t0",
+            ended_at="t1",
+            workspace_root=str(request.workspace_root),
+            workspace_mode=request.workspace_mode,
+            workspace_note=request.workspace_note,
+        )
+
+
+class FlakyStallBackend:
+    name = "flaky-stall"
+
+    def __init__(self):
+        self.calls = {}
+
+    def run(self, request, stall_timeout_seconds=0.0, heartbeat_interval_seconds=5.0, heartbeat_callback=None):
+        key = (request.stage.stage_id, request.worker.role)
+        count = self.calls.get(key, 0)
+        self.calls[key] = count + 1
+        if count == 0:
+            return WorkerResult(
+                stage_id=request.stage.stage_id,
+                role=request.worker.role,
+                status="stalled",
+                summary="first attempt stalled",
+                started_at="t0",
+                ended_at="t1",
+                workspace_root=str(request.workspace_root),
+                workspace_mode=request.workspace_mode,
+                workspace_note=request.workspace_note,
+                error="stalled",
+            )
+        return WorkerResult(
+            stage_id=request.stage.stage_id,
+            role=request.worker.role,
+            status="completed",
+            summary="second attempt completed",
+            started_at="t2",
+            ended_at="t3",
+            workspace_root=str(request.workspace_root),
+            workspace_mode=request.workspace_mode,
+            workspace_note=request.workspace_note,
+        )
+
+
 class RuntimeTests(unittest.TestCase):
     def test_parallel_stage_waits_for_all_workers(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -342,7 +403,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(result.status, "completed")
             self.assertEqual(request.workspace_mode, "worktree")
             self.assertNotEqual(request.workspace_root, repo_root)
-            self.assertTrue((request.workspace_root / ".git").exists())
+            self.assertTrue((Path(result.run_dir) / "worktrees_manifest.json").exists())
 
     def test_worktree_isolation_falls_back_when_repo_is_dirty(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -542,6 +603,139 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(len(merge_result["applied"]), 2)
             self.assertEqual((repo_root / "a.txt").read_text(encoding="utf-8"), "changed-a\n")
             self.assertEqual((repo_root / "b.txt").read_text(encoding="utf-8"), "changed-b\n")
+
+    def test_same_file_disjoint_hunks_are_safe_to_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            (repo_root / "shared.txt").write_text(
+                "\n".join([f"line-{index}" for index in range(12)]) + "\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo_root), "add", "shared.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+            profile = resolve_profile(repo_root)
+            state_root = Path(temp_dir) / "state"
+            result = SupervisorRuntime(
+                backend=LineEditingBackend(
+                    {
+                        ("parallel-edit", "worker-a"): ("shared.txt", 0, "changed-a"),
+                        ("parallel-edit", "worker-b"): ("shared.txt", 11, "changed-z"),
+                    }
+                ),
+                state_root=state_root,
+                isolation_mode="worktree",
+            ).execute(
+                task="agent team edit separate hunks",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(
+                        Stage(
+                            "parallel-edit",
+                            "parallel",
+                            (WorkerSpec("worker-a", "edit first line"), WorkerSpec("worker-b", "edit last line")),
+                            "edit shared file safely",
+                        ),
+                    ),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            loaded = load_run(state_root, result.run_id)
+            merge_plan = build_merge_plan(loaded)
+            self.assertTrue(merge_plan["safe_to_apply"])
+            self.assertTrue(
+                all(
+                    record["merge_class"] in {"safe_non_overlapping", "safe_same_file_disjoint_hunks"}
+                    for record in merge_plan["patch_records"]
+                )
+            )
+
+    def test_overlapping_hunks_generate_blocked_merge_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            (repo_root / "shared.txt").write_text("a\nb\nc\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "shared.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+            profile = resolve_profile(repo_root)
+            state_root = Path(temp_dir) / "state"
+            result = SupervisorRuntime(
+                backend=LineEditingBackend(
+                    {
+                        ("parallel-edit", "worker-a"): ("shared.txt", 1, "changed-b-left"),
+                        ("parallel-edit", "worker-b"): ("shared.txt", 1, "changed-b-right"),
+                    }
+                ),
+                state_root=state_root,
+                isolation_mode="worktree",
+            ).execute(
+                task="agent team edit overlapping hunks",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(
+                        Stage(
+                            "parallel-edit",
+                            "parallel",
+                            (WorkerSpec("worker-a", "edit"), WorkerSpec("worker-b", "edit")),
+                            "edit same line",
+                        ),
+                    ),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            loaded = load_run(state_root, result.run_id)
+            merge_plan = build_merge_plan(loaded)
+            self.assertFalse(merge_plan["safe_to_apply"])
+            self.assertTrue(merge_plan["overlaps"])
+
+    def test_worktree_stall_retries_once_and_completes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            (repo_root / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+            profile = resolve_profile(repo_root)
+            backend = FlakyStallBackend()
+            result = SupervisorRuntime(
+                backend=backend,
+                state_root=Path(temp_dir) / "state",
+                isolation_mode="worktree",
+                max_worker_retries=1,
+            ).execute(
+                task="agent team retry stalled worker",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.stage_results[0].worker_results[0].retry_count, 1)
 
 
 if __name__ == "__main__":

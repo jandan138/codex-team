@@ -6,13 +6,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
+from .cleanup import finalize_run_artifacts, register_workspace_owner, release_worktree
 from .contracts import Plan, Stage, WorkerSpec, plan_to_dict
+from .heartbeat_ops import append_heartbeat, derive_health, update_heartbeat_state
 from .profiles import ProfileResolution
 from .merge_ops import collect_worker_merge_artifacts
+from .recovery import should_retry_worker
 from .state_store import (
     append_event,
     create_run_paths,
     default_state_root,
+    read_json,
     write_json,
     write_worker_record,
 )
@@ -54,10 +58,20 @@ class RunResult:
     isolation_mode: str
     stall_timeout_seconds: float
     heartbeat_interval_seconds: float
+    max_worker_retries: int
     detached: bool
     supervisor_pid: int
     stage_results: tuple[StageResult, ...]
     replan_required: bool
+    created_at: str = ""
+    started_at: str = ""
+    ended_at: str = ""
+    finalized_at: str = ""
+    cleanup_status: str = ""
+    retention_class: str = ""
+    retention_until: str = ""
+    gc_eligible: bool = False
+    job_id: str = ""
 
     def to_dict(self) -> Dict[str, object]:
         payload = asdict(self)
@@ -73,12 +87,14 @@ class SupervisorRuntime:
         isolation_mode: str = "auto",
         stall_timeout_seconds: float = 300.0,
         heartbeat_interval_seconds: float = 5.0,
+        max_worker_retries: int = 1,
     ):
         self._backend = backend
         self._state_root = state_root or default_state_root()
         self._isolation_mode = isolation_mode
         self._stall_timeout_seconds = stall_timeout_seconds
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        self._max_worker_retries = max_worker_retries
 
     def execute(
         self,
@@ -94,6 +110,7 @@ class SupervisorRuntime:
         detached: bool = False,
         supervisor_pid: int = 0,
     ) -> RunResult:
+        existing_summary = {}
         run_paths = create_run_paths(
             self._state_root,
             plan.repo_slug,
@@ -101,6 +118,10 @@ class SupervisorRuntime:
             run_id=run_id_override or None,
             reuse_existing=bool(run_id_override),
         )
+        if run_id_override and run_paths.summary_path.exists():
+            existing_summary = read_json(run_paths.summary_path)
+        created_at = str(existing_summary.get("created_at", "")) or _utcnow()
+        started_at = _utcnow()
         base_summary = {
             "run_id": run_paths.run_id,
             "repo_slug": plan.repo_slug,
@@ -116,8 +137,20 @@ class SupervisorRuntime:
             "isolation_mode": self._isolation_mode,
             "stall_timeout_seconds": self._stall_timeout_seconds,
             "heartbeat_interval_seconds": self._heartbeat_interval_seconds,
+            "max_worker_retries": self._max_worker_retries,
             "detached": detached,
             "supervisor_pid": supervisor_pid,
+            "created_at": created_at,
+            "started_at": started_at,
+            "ended_at": "",
+            "finalized_at": "",
+            "cleanup_status": "pending",
+            "retention_class": str(existing_summary.get("retention_class", "")),
+            "retention_until": str(existing_summary.get("retention_until", "")),
+            "gc_eligible": bool(existing_summary.get("gc_eligible", False)),
+            "job_id": str(existing_summary.get("job_id", "")),
+            "supervisor_started_at": started_at if detached and supervisor_pid else str(existing_summary.get("supervisor_started_at", "")),
+            "supervisor_exited_at": "",
         }
         write_json(
             run_paths.plan_path,
@@ -214,6 +247,7 @@ class SupervisorRuntime:
                 )
                 break
 
+        ended_at = _utcnow()
         result = RunResult(
             run_id=run_paths.run_id,
             status=run_status,
@@ -230,10 +264,14 @@ class SupervisorRuntime:
             isolation_mode=self._isolation_mode,
             stall_timeout_seconds=self._stall_timeout_seconds,
             heartbeat_interval_seconds=self._heartbeat_interval_seconds,
+            max_worker_retries=self._max_worker_retries,
             detached=detached,
             supervisor_pid=supervisor_pid,
             stage_results=tuple(stage_results),
             replan_required=replan_required,
+            created_at=created_at,
+            started_at=started_at,
+            ended_at=ended_at,
         )
         append_event(
             run_paths.events_path,
@@ -251,7 +289,39 @@ class SupervisorRuntime:
                 "active_stage_execution": "",
             },
         )
-        return result
+        finalize_run_artifacts(run_paths.root)
+        finalized_summary = read_json(run_paths.summary_path)
+        return RunResult(
+            run_id=result.run_id,
+            status=result.status,
+            repo_slug=result.repo_slug,
+            workflow=result.workflow,
+            mode=result.mode,
+            backend=result.backend,
+            run_dir=result.run_dir,
+            parent_run_id=result.parent_run_id,
+            plan_version=result.plan_version,
+            start_stage_index=result.start_stage_index,
+            trigger=result.trigger,
+            trigger_reason=result.trigger_reason,
+            isolation_mode=result.isolation_mode,
+            stall_timeout_seconds=result.stall_timeout_seconds,
+            heartbeat_interval_seconds=result.heartbeat_interval_seconds,
+            max_worker_retries=result.max_worker_retries,
+            detached=result.detached,
+            supervisor_pid=result.supervisor_pid,
+            stage_results=result.stage_results,
+            replan_required=result.replan_required,
+            created_at=result.created_at,
+            started_at=result.started_at,
+            ended_at=result.ended_at,
+            finalized_at=str(finalized_summary.get("finalized_at", "")),
+            cleanup_status=str(finalized_summary.get("cleanup_status", "")),
+            retention_class=str(finalized_summary.get("retention_class", "")),
+            retention_until=str(finalized_summary.get("retention_until", "")),
+            gc_eligible=bool(finalized_summary.get("gc_eligible", False)),
+            job_id=str(finalized_summary.get("job_id", "")),
+        )
 
     def _execute_stage(
         self,
@@ -349,117 +419,188 @@ class SupervisorRuntime:
         stage: Stage,
         worker: WorkerSpec,
     ) -> WorkerResult:
-        workspace = select_workspace(
-            repo_root=profile.repo_root,
-            worktrees_root=run_paths.worktrees_dir,
-            stage_id=stage.stage_id,
-            role=worker.role,
-            isolation_mode=self._isolation_mode,
-            plan_mode=plan.mode,
-        )
         worker_dir = run_paths.workers_dir / f"{stage.stage_id}__{worker.role}"
         worker_dir.mkdir(parents=True, exist_ok=True)
-        append_event(
-            run_paths.events_path,
-            "worker_workspace_selected",
-            {
-                "stage_id": stage.stage_id,
-                "role": worker.role,
-                "workspace_root": str(workspace.root),
-                "workspace_mode": workspace.mode,
-                "workspace_note": workspace.note,
-            },
-        )
-        append_event(
-            run_paths.events_path,
-            "worker_started",
-            {
-                "stage_id": stage.stage_id,
-                "role": worker.role,
-            },
-        )
-        request = WorkerRequest(
-            run_id=run_paths.run_id,
-            repo_root=profile.repo_root,
-            workspace_root=workspace.root,
-            workspace_mode=workspace.mode,
-            workspace_note=workspace.note,
-            profile_path=profile.profile_path,
-            default_profile_path=profile.default_profile_path,
-            task=task,
-            workflow=plan.workflow,
-            plan=plan,
-            stage=stage,
-            worker=worker,
-            worker_output_dir=worker_dir,
-        )
         heartbeat_path = worker_dir / "heartbeat.json"
+        heartbeat_history_path = worker_dir / "heartbeat.jsonl"
+        attempts = []
+        retry_count = 0
+        final_result: Optional[WorkerResult] = None
 
-        def heartbeat_callback(payload: Dict[str, object]) -> None:
-            heartbeat_record = {
-                "stage_id": stage.stage_id,
-                "role": worker.role,
-                "workspace_root": str(workspace.root),
-                "workspace_mode": workspace.mode,
-                **payload,
-            }
-            write_json(heartbeat_path, heartbeat_record)
-            append_event(
-                run_paths.events_path,
-                "worker_heartbeat",
-                heartbeat_record,
-            )
-        try:
-            result = self._backend.run(
-                request,
-                stall_timeout_seconds=self._stall_timeout_seconds,
-                heartbeat_interval_seconds=self._heartbeat_interval_seconds,
-                heartbeat_callback=heartbeat_callback,
-            )
-        except Exception as exc:  # pragma: no cover - defensive conversion
-            failed_note = worker_dir / "last_message.txt"
-            failed_summary = f"Worker `{worker.role}` crashed: {exc}"
-            failed_note.write_text(failed_summary + "\n", encoding="utf-8")
-            result = WorkerResult(
+        while True:
+            workspace = select_workspace(
+                repo_root=profile.repo_root,
+                worktrees_root=run_paths.worktrees_dir,
                 stage_id=stage.stage_id,
                 role=worker.role,
-                status="failed",
-                summary=failed_summary,
-                started_at=_utcnow(),
-                ended_at=_utcnow(),
-                output_message_path=str(failed_note),
-                workspace_root=str(workspace.root),
+                isolation_mode=self._isolation_mode,
+                plan_mode=plan.mode,
+                attempt_index=retry_count,
+            )
+            register_workspace_owner(
+                run_paths.root,
+                worker_dir,
+                workspace.root,
+                workspace.mode,
+                stage.stage_id,
+                worker.role,
+                attempt_index=retry_count,
+            )
+            append_event(
+                run_paths.events_path,
+                "worker_workspace_selected",
+                {
+                    "stage_id": stage.stage_id,
+                    "role": worker.role,
+                    "workspace_root": str(workspace.root),
+                    "workspace_mode": workspace.mode,
+                    "workspace_note": workspace.note,
+                    "attempt_index": retry_count,
+                },
+            )
+            append_event(
+                run_paths.events_path,
+                "worker_started",
+                {
+                    "stage_id": stage.stage_id,
+                    "role": worker.role,
+                    "attempt_index": retry_count,
+                },
+            )
+            request = WorkerRequest(
+                run_id=run_paths.run_id,
+                repo_root=profile.repo_root,
+                workspace_root=workspace.root,
                 workspace_mode=workspace.mode,
                 workspace_note=workspace.note,
-                error=str(exc),
+                profile_path=profile.profile_path,
+                default_profile_path=profile.default_profile_path,
+                task=task,
+                workflow=plan.workflow,
+                plan=plan,
+                stage=stage,
+                worker=worker,
+                worker_output_dir=worker_dir,
             )
-        merge_record = collect_worker_merge_artifacts(
-            repo_root=profile.repo_root,
-            workspace_root=workspace.root,
-            workspace_mode=workspace.mode,
-            stage_id=stage.stage_id,
-            role=worker.role,
-            worker_dir=worker_dir,
-        )
-        write_worker_record(worker_dir / "result.json", result.to_dict())
-        append_event(
-            run_paths.events_path,
-            "worker_finished",
-            {
-                "stage_id": stage.stage_id,
-                "role": worker.role,
-                "status": result.status,
-            },
-        )
-        append_event(
-            run_paths.events_path,
-            "worker_merge_artifacts_collected",
-            {
-                "stage_id": stage.stage_id,
-                "role": worker.role,
-                "patch_exists": merge_record.patch_exists,
-                "changed_files": list(merge_record.changed_files),
-                "workspace_mode": merge_record.workspace_mode,
-            },
-        )
-        return result
+            heartbeat_state: Dict[str, object] = {}
+
+            def heartbeat_callback(payload: Dict[str, object]) -> None:
+                ts = _utcnow()
+                heartbeat_record = update_heartbeat_state(heartbeat_state, payload, ts)
+                heartbeat_record.update(
+                    {
+                        "stage_id": stage.stage_id,
+                        "role": worker.role,
+                        "workspace_root": str(workspace.root),
+                        "workspace_mode": workspace.mode,
+                        "attempt_index": retry_count,
+                    }
+                )
+                heartbeat_state.update(heartbeat_record)
+                write_json(heartbeat_path, heartbeat_record)
+                append_heartbeat(heartbeat_history_path, heartbeat_record)
+                append_event(
+                    run_paths.events_path,
+                    "worker_heartbeat",
+                    heartbeat_record,
+                )
+
+            try:
+                result = self._backend.run(
+                    request,
+                    stall_timeout_seconds=self._stall_timeout_seconds,
+                    heartbeat_interval_seconds=self._heartbeat_interval_seconds,
+                    heartbeat_callback=heartbeat_callback,
+                )
+            except Exception as exc:  # pragma: no cover - defensive conversion
+                failed_note = worker_dir / "last_message.txt"
+                failed_summary = f"Worker `{worker.role}` crashed: {exc}"
+                failed_note.write_text(failed_summary + "\n", encoding="utf-8")
+                result = WorkerResult(
+                    stage_id=stage.stage_id,
+                    role=worker.role,
+                    status="failed",
+                    summary=failed_summary,
+                    started_at=_utcnow(),
+                    ended_at=_utcnow(),
+                    output_message_path=str(failed_note),
+                    workspace_root=str(workspace.root),
+                    workspace_mode=workspace.mode,
+                    workspace_note=workspace.note,
+                    error=str(exc),
+                )
+            health = derive_health(
+                heartbeat_state,
+                now_iso=result.ended_at,
+                final_status=result.status,
+                retry_count=retry_count,
+            )
+            result = result.evolve(
+                attempt_count=retry_count + 1,
+                heartbeat_path=str(heartbeat_path),
+                heartbeat_history_path=str(heartbeat_history_path),
+                **health,
+            )
+            merge_record = collect_worker_merge_artifacts(
+                repo_root=profile.repo_root,
+                workspace_root=workspace.root,
+                workspace_mode=workspace.mode,
+                stage_id=stage.stage_id,
+                role=worker.role,
+                worker_dir=worker_dir,
+            )
+            attempts.append(
+                {
+                    "attempt_index": retry_count,
+                    "workspace_root": str(workspace.root),
+                    "workspace_mode": workspace.mode,
+                    "status": result.status,
+                    "merge_class": merge_record.merge_class,
+                }
+            )
+            append_event(
+                run_paths.events_path,
+                "worker_merge_artifacts_collected",
+                {
+                    "stage_id": stage.stage_id,
+                    "role": worker.role,
+                    "patch_exists": merge_record.patch_exists,
+                    "changed_files": list(merge_record.changed_files),
+                    "workspace_mode": merge_record.workspace_mode,
+                    "attempt_index": retry_count,
+                    "merge_class": merge_record.merge_class,
+                },
+            )
+            if should_retry_worker(result.status, workspace.mode, retry_count, self._max_worker_retries):
+                append_event(
+                    run_paths.events_path,
+                    "worker_retry_scheduled",
+                    {
+                        "stage_id": stage.stage_id,
+                        "role": worker.role,
+                        "attempt_index": retry_count,
+                        "next_attempt_index": retry_count + 1,
+                    },
+                )
+                if workspace.mode == "worktree":
+                    release_worktree(run_paths.root, workspace.root, "retry scheduled")
+                retry_count += 1
+                continue
+            final_result = result
+            if workspace.mode == "worktree" and not merge_record.patch_exists:
+                release_worktree(run_paths.root, workspace.root, "no patchable changes")
+            append_event(
+                run_paths.events_path,
+                "worker_finished",
+                {
+                    "stage_id": stage.stage_id,
+                    "role": worker.role,
+                    "status": result.status,
+                    "attempt_count": retry_count + 1,
+                },
+            )
+            break
+
+        write_json(worker_dir / "attempts.json", {"attempts": attempts})
+        write_worker_record(worker_dir / "result.json", final_result.to_dict())
+        return final_result

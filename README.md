@@ -7,8 +7,8 @@ target repository and without replacing the native `codex` command.
 
 ## Current scope
 
-This repository currently implements the process specification layer and the phase-5
-supervisor runtime:
+This repository currently implements the process specification layer and the
+phase-7 supervisor runtime:
 
 - a standalone `codex-team` launcher skeleton
 - externalized `.codex/` profiles kept in this repository
@@ -201,3 +201,5 @@ Behavior:
 
 - `docs/process-spec.md`: system behavior and execution contract
 - `docs/plan-schema.md`: first-pass plan structure
+- `docs/runtime-platform-plan.md`: fully landed roadmap for merge recovery,
+  cleanup, heartbeat recovery, and queue/daemon mode

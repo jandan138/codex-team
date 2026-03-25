@@ -6,6 +6,7 @@ from typing import Dict, Iterable, Optional
 
 from .classifier import classify_task
 from .contracts import Plan, plan_from_dict
+from .process_ops import is_pid_alive
 from .planner import build_plan, render_preview
 from .profiles import ProfileResolution, resolve_profile
 from .runtime import RunResult, SupervisorRuntime
@@ -78,11 +79,28 @@ def render_status(loaded: LoadedRun) -> str:
     lines.append(f"Isolation: {loaded.summary.get('isolation_mode', 'unknown')}")
     lines.append(f"Stall timeout: {loaded.summary.get('stall_timeout_seconds', 'unknown')}")
     lines.append(f"Heartbeat interval: {loaded.summary.get('heartbeat_interval_seconds', 'unknown')}")
+    lines.append(f"Max worker retries: {loaded.summary.get('max_worker_retries', 'unknown')}")
     lines.append(f"Detached: {'yes' if loaded.summary.get('detached') else 'no'}")
     supervisor_pid = loaded.summary.get("supervisor_pid", 0)
     if supervisor_pid:
         lines.append(f"Supervisor PID: {supervisor_pid}")
+        if loaded.summary.get("status") not in {"completed", "failed", "stalled", "cancelled", "abandoned"}:
+            lines.append(f"Supervisor alive: {'yes' if is_pid_alive(int(supervisor_pid)) else 'no'}")
     lines.append(f"Replan required: {'yes' if loaded.summary.get('replan_required') else 'no'}")
+    if loaded.summary.get("created_at"):
+        lines.append(f"Created at: {loaded.summary.get('created_at')}")
+    if loaded.summary.get("started_at"):
+        lines.append(f"Started at: {loaded.summary.get('started_at')}")
+    if loaded.summary.get("ended_at"):
+        lines.append(f"Ended at: {loaded.summary.get('ended_at')}")
+    if loaded.summary.get("finalized_at"):
+        lines.append(f"Finalized at: {loaded.summary.get('finalized_at')}")
+    if loaded.summary.get("retention_class"):
+        lines.append(f"Retention class: {loaded.summary.get('retention_class')}")
+    if loaded.summary.get("retention_until"):
+        lines.append(f"Retention until: {loaded.summary.get('retention_until')}")
+    if loaded.summary.get("job_id"):
+        lines.append(f"Job ID: {loaded.summary.get('job_id')}")
     active_stage_id = loaded.summary.get("active_stage_id", "")
     if active_stage_id:
         lines.append(f"Active stage: {active_stage_id} [{loaded.summary.get('active_stage_execution', '')}]")
@@ -90,7 +108,14 @@ def render_status(loaded: LoadedRun) -> str:
     if stage_results:
         lines.append("Stages:")
         for stage in stage_results:
-            roles = ",".join(result["role"] for result in stage.get("worker_results", []))
+            roles = ",".join(
+                "{role}[{status}{retry}]".format(
+                    role=result["role"],
+                    status=result.get("health_state") or result.get("status"),
+                    retry=f",retry={result.get('retry_count', 0)}" if result.get("retry_count", 0) else "",
+                )
+                for result in stage.get("worker_results", [])
+            )
             lines.append(f"- {stage['stage_id']}: {stage['status']} ({roles})")
     return "\n".join(lines)
 
@@ -126,6 +151,7 @@ def resume_run(
     isolation_mode: str = "auto",
     stall_timeout_seconds: float = 300.0,
     heartbeat_interval_seconds: float = 5.0,
+    max_worker_retries: int = 1,
 ) -> Optional[RunResult]:
     loaded = load_run(state_root, run_id)
     if loaded.summary["status"] == "completed":
@@ -139,6 +165,7 @@ def resume_run(
         isolation_mode=isolation_mode,
         stall_timeout_seconds=stall_timeout_seconds,
         heartbeat_interval_seconds=heartbeat_interval_seconds,
+        max_worker_retries=max_worker_retries,
     )
     return runtime.execute(
         task=loaded.plan_record["task"],
@@ -160,6 +187,7 @@ def replan_run(
     isolation_mode: str = "auto",
     stall_timeout_seconds: float = 300.0,
     heartbeat_interval_seconds: float = 5.0,
+    max_worker_retries: int = 1,
 ) -> RunResult:
     loaded = load_run(state_root, run_id)
     task = task_override or loaded.plan_record["task"]
@@ -172,6 +200,7 @@ def replan_run(
         isolation_mode=isolation_mode,
         stall_timeout_seconds=stall_timeout_seconds,
         heartbeat_interval_seconds=heartbeat_interval_seconds,
+        max_worker_retries=max_worker_retries,
     )
     return runtime.execute(
         task=task,
@@ -227,6 +256,7 @@ def render_worker_log(
         "message": "last_message.txt",
         "result": "result.json",
         "heartbeat": "heartbeat.json",
+        "heartbeat-history": "heartbeat.jsonl",
     }
     path = worker_dir / name_map[kind]
     if not path.exists():

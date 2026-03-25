@@ -72,6 +72,21 @@ def read_json(path: Path) -> Dict[str, object]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def normalize_summary(payload: Dict[str, object]) -> Dict[str, object]:
+    payload.setdefault("created_at", "")
+    payload.setdefault("started_at", "")
+    payload.setdefault("ended_at", "")
+    payload.setdefault("finalized_at", "")
+    payload.setdefault("cleanup_status", "")
+    payload.setdefault("retention_class", "")
+    payload.setdefault("retention_until", "")
+    payload.setdefault("gc_eligible", False)
+    payload.setdefault("job_id", "")
+    payload.setdefault("supervisor_started_at", "")
+    payload.setdefault("supervisor_exited_at", "")
+    return payload
+
+
 def append_event(path: Path, event_type: str, payload: Optional[Dict[str, object]] = None) -> None:
     record = {
         "ts": _utcnow(),
@@ -116,8 +131,22 @@ def find_latest_run_dir(state_root: Path, repo_slug: str) -> Optional[Path]:
 
 
 def load_run_summary(run_dir: Path) -> Dict[str, object]:
-    return read_json(run_dir / "summary.json")
+    return normalize_summary(read_json(run_dir / "summary.json"))
 
 
 def load_run_plan_record(run_dir: Path) -> Dict[str, object]:
     return read_json(run_dir / "plan.json")
+
+
+def list_run_dirs(state_root: Path, repo_slug: Optional[str] = None) -> List[Path]:
+    if repo_slug is not None:
+        repo_dir = state_root / repo_slug
+        if not repo_dir.exists():
+            return []
+        return sorted(path for path in repo_dir.iterdir() if path.is_dir())
+    run_dirs: List[Path] = []
+    for repo_dir in sorted(path for path in state_root.iterdir() if path.is_dir()):
+        if repo_dir.name == "daemon":
+            continue
+        run_dirs.extend(sorted(path for path in repo_dir.iterdir() if path.is_dir()))
+    return run_dirs
