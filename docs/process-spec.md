@@ -165,3 +165,23 @@ Phase 6 adds worktree result collection and safe merge recovery:
 2. merge metadata must record changed files and whether the patch is safe to apply
 3. `merge --strategy plan` renders a summary of patch owners and file overlaps
 4. `merge --strategy apply-safe` only applies patches when file sets do not overlap and the source repository is clean
+
+## Phase-7 heartbeat behavior
+
+Phase 7 refines stall handling with heartbeats:
+
+1. workers emit liveness heartbeats while still running
+2. workers emit progress heartbeats when observable progress occurs
+3. progress heartbeats reset the stall deadline
+4. liveness heartbeats alone do not count as progress
+5. heartbeat artifacts must be persisted as `heartbeat.json` and mirrored into events
+
+## Phase-7 detached execution behavior
+
+Phase 7 adds detached supervisor execution:
+
+1. `run --detach` allocates a run id before execution starts
+2. the parent process returns immediately after spawning a detached child
+3. the detached child owns the real execution and updates run state on disk
+4. `status`, `watch`, and `logs` must work against detached runs
+5. detached run summaries must record `detached=true` and the supervisor pid

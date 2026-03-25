@@ -167,6 +167,36 @@ codex-team merge <run_id> --strategy apply-safe
 `apply-safe` only applies patches when the source repository is clean and worker file sets do
 not overlap.
 
+## Phase-7 heartbeat and detached execution
+
+`codex-team` now supports finer worker heartbeat tracking and detached supervisor runs.
+
+Run a background job:
+
+```bash
+codex-team run \
+  --backend dry-run \
+  --detach \
+  --repo /path/to/repo \
+  "agent team 后台执行一个小任务"
+```
+
+Then inspect it:
+
+```bash
+codex-team status <run_id>
+codex-team watch <run_id>
+codex-team logs <run_id> --kind heartbeat --stage implement --worker implementation-engineer
+```
+
+Behavior:
+
+- `--detach` returns immediately with a `run_id` and supervisor pid
+- the detached child continues execution and updates `summary.json`
+- workers emit liveness/progress heartbeats into `heartbeat.json`
+- `events.jsonl` also records `worker_heartbeat` events
+- stall detection now uses observed progress heartbeats, not only coarse total runtime
+
 ## Documents
 
 - `docs/process-spec.md`: system behavior and execution contract

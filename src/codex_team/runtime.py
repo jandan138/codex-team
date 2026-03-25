@@ -53,6 +53,9 @@ class RunResult:
     trigger_reason: str
     isolation_mode: str
     stall_timeout_seconds: float
+    heartbeat_interval_seconds: float
+    detached: bool
+    supervisor_pid: int
     stage_results: tuple[StageResult, ...]
     replan_required: bool
 
@@ -69,11 +72,13 @@ class SupervisorRuntime:
         state_root: Optional[Path] = None,
         isolation_mode: str = "auto",
         stall_timeout_seconds: float = 300.0,
+        heartbeat_interval_seconds: float = 5.0,
     ):
         self._backend = backend
         self._state_root = state_root or default_state_root()
         self._isolation_mode = isolation_mode
         self._stall_timeout_seconds = stall_timeout_seconds
+        self._heartbeat_interval_seconds = heartbeat_interval_seconds
 
     def execute(
         self,
@@ -85,8 +90,17 @@ class SupervisorRuntime:
         plan_version: int = 1,
         trigger: str = "new",
         trigger_reason: str = "",
+        run_id_override: str = "",
+        detached: bool = False,
+        supervisor_pid: int = 0,
     ) -> RunResult:
-        run_paths = create_run_paths(self._state_root, plan.repo_slug, plan.workflow)
+        run_paths = create_run_paths(
+            self._state_root,
+            plan.repo_slug,
+            plan.workflow,
+            run_id=run_id_override or None,
+            reuse_existing=bool(run_id_override),
+        )
         base_summary = {
             "run_id": run_paths.run_id,
             "repo_slug": plan.repo_slug,
@@ -101,6 +115,9 @@ class SupervisorRuntime:
             "trigger_reason": trigger_reason,
             "isolation_mode": self._isolation_mode,
             "stall_timeout_seconds": self._stall_timeout_seconds,
+            "heartbeat_interval_seconds": self._heartbeat_interval_seconds,
+            "detached": detached,
+            "supervisor_pid": supervisor_pid,
         }
         write_json(
             run_paths.plan_path,
@@ -117,6 +134,7 @@ class SupervisorRuntime:
                 "trigger_reason": trigger_reason,
                 "isolation_mode": self._isolation_mode,
                 "stall_timeout_seconds": self._stall_timeout_seconds,
+                "heartbeat_interval_seconds": self._heartbeat_interval_seconds,
                 "plan": plan_to_dict(plan),
             },
         )
@@ -146,6 +164,7 @@ class SupervisorRuntime:
                 "trigger_reason": trigger_reason,
                 "isolation_mode": self._isolation_mode,
                 "stall_timeout_seconds": self._stall_timeout_seconds,
+                "heartbeat_interval_seconds": self._heartbeat_interval_seconds,
             },
         )
 
@@ -210,6 +229,9 @@ class SupervisorRuntime:
             trigger_reason=trigger_reason,
             isolation_mode=self._isolation_mode,
             stall_timeout_seconds=self._stall_timeout_seconds,
+            heartbeat_interval_seconds=self._heartbeat_interval_seconds,
+            detached=detached,
+            supervisor_pid=supervisor_pid,
             stage_results=tuple(stage_results),
             replan_required=replan_required,
         )
@@ -371,8 +393,29 @@ class SupervisorRuntime:
             worker=worker,
             worker_output_dir=worker_dir,
         )
+        heartbeat_path = worker_dir / "heartbeat.json"
+
+        def heartbeat_callback(payload: Dict[str, object]) -> None:
+            heartbeat_record = {
+                "stage_id": stage.stage_id,
+                "role": worker.role,
+                "workspace_root": str(workspace.root),
+                "workspace_mode": workspace.mode,
+                **payload,
+            }
+            write_json(heartbeat_path, heartbeat_record)
+            append_event(
+                run_paths.events_path,
+                "worker_heartbeat",
+                heartbeat_record,
+            )
         try:
-            result = self._backend.run(request, stall_timeout_seconds=self._stall_timeout_seconds)
+            result = self._backend.run(
+                request,
+                stall_timeout_seconds=self._stall_timeout_seconds,
+                heartbeat_interval_seconds=self._heartbeat_interval_seconds,
+                heartbeat_callback=heartbeat_callback,
+            )
         except Exception as exc:  # pragma: no cover - defensive conversion
             failed_note = worker_dir / "last_message.txt"
             failed_summary = f"Worker `{worker.role}` crashed: {exc}"

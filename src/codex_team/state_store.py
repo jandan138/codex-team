@@ -16,6 +16,15 @@ def default_state_root() -> Path:
     return Path.home() / ".codex-team" / "runs"
 
 
+def build_run_id(repo_slug: str, workflow: str) -> str:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"run_{timestamp}_{repo_slug}_{workflow}_{uuid4().hex[:8]}"
+
+
+def build_run_root(state_root: Path, repo_slug: str, run_id: str) -> Path:
+    return state_root / repo_slug / run_id
+
+
 @dataclass(frozen=True)
 class RunPaths:
     run_id: str
@@ -27,14 +36,23 @@ class RunPaths:
     worktrees_dir: Path
 
 
-def create_run_paths(state_root: Path, repo_slug: str, workflow: str) -> RunPaths:
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"run_{timestamp}_{repo_slug}_{workflow}_{uuid4().hex[:8]}"
-    root = state_root / repo_slug / run_id
+def create_run_paths(
+    state_root: Path,
+    repo_slug: str,
+    workflow: str,
+    run_id: Optional[str] = None,
+    reuse_existing: bool = False,
+) -> RunPaths:
+    run_id = run_id or build_run_id(repo_slug, workflow)
+    root = build_run_root(state_root, repo_slug, run_id)
     workers_dir = root / "workers"
     worktrees_dir = root / "worktrees"
-    workers_dir.mkdir(parents=True, exist_ok=False)
-    worktrees_dir.mkdir(parents=True, exist_ok=False)
+    if reuse_existing and root.exists():
+        workers_dir.mkdir(parents=True, exist_ok=True)
+        worktrees_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        workers_dir.mkdir(parents=True, exist_ok=False)
+        worktrees_dir.mkdir(parents=True, exist_ok=False)
     return RunPaths(
         run_id=run_id,
         root=root,

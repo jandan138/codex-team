@@ -19,7 +19,7 @@ from codex_team.worker import ScriptedOutcome, ScriptedWorkerBackend, WorkerResu
 class CrashingBackend:
     name = "crashing"
 
-    def run(self, request, stall_timeout_seconds=0.0):
+    def run(self, request, stall_timeout_seconds=0.0, heartbeat_interval_seconds=5.0, heartbeat_callback=None):
         raise RuntimeError("backend exploded")
 
 
@@ -29,8 +29,8 @@ class InspectingBackend:
     def __init__(self):
         self.requests = []
 
-    def run(self, request, stall_timeout_seconds=0.0):
-        self.requests.append((request, stall_timeout_seconds))
+    def run(self, request, stall_timeout_seconds=0.0, heartbeat_interval_seconds=5.0, heartbeat_callback=None):
+        self.requests.append((request, stall_timeout_seconds, heartbeat_interval_seconds))
         return WorkerResult(
             stage_id=request.stage.stage_id,
             role=request.worker.role,
@@ -54,7 +54,7 @@ class ModifyingBackend:
     def __init__(self, updates):
         self._updates = updates
 
-    def run(self, request, stall_timeout_seconds=0.0):
+    def run(self, request, stall_timeout_seconds=0.0, heartbeat_interval_seconds=5.0, heartbeat_callback=None):
         relative_path, content = self._updates[(request.stage.stage_id, request.worker.role)]
         target = request.workspace_root / relative_path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -338,7 +338,7 @@ class RuntimeTests(unittest.TestCase):
                 ),
                 profile=profile,
             )
-            request, _ = backend.requests[0]
+            request, _, _ = backend.requests[0]
             self.assertEqual(result.status, "completed")
             self.assertEqual(request.workspace_mode, "worktree")
             self.assertNotEqual(request.workspace_root, repo_root)
@@ -376,7 +376,7 @@ class RuntimeTests(unittest.TestCase):
                 ),
                 profile=profile,
             )
-            request, _ = backend.requests[0]
+            request, _, _ = backend.requests[0]
             self.assertEqual(request.workspace_mode, "source")
             self.assertIn("dirty", request.workspace_note)
 
@@ -408,6 +408,41 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(result.replan_required)
             self.assertEqual(result.stage_results[0].status, "stalled")
             self.assertEqual(result.stage_results[0].worker_results[0].status, "stalled")
+
+    def test_progress_heartbeat_prevents_false_stall(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            profile = resolve_profile(repo_root)
+            result = SupervisorRuntime(
+                backend=ScriptedWorkerBackend(
+                    {
+                        ("implement", "worker-a"): ScriptedOutcome(
+                            delay_seconds=0.2,
+                            summary="slow but alive",
+                            progress_interval_seconds=0.02,
+                        )
+                    }
+                ),
+                state_root=Path(temp_dir) / "state",
+                stall_timeout_seconds=0.05,
+                heartbeat_interval_seconds=0.02,
+            ).execute(
+                task="agent team do work slowly",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            self.assertEqual(result.status, "completed")
+            heartbeat_path = Path(result.run_dir) / "workers" / "implement__worker-a" / "heartbeat.json"
+            self.assertTrue(heartbeat_path.exists())
 
     def test_merge_artifacts_are_collected_for_worktree_workers(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

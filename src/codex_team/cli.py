@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
 from .classifier import classify_task
-from .contracts import Plan, Stage, WorkerSpec
+from .contracts import Plan, Stage, WorkerSpec, plan_to_dict
 from .merge_ops import apply_safe_merge, render_merge_plan, resolve_merge_plan
 from .planner import build_plan, render_preview
 from .profiles import resolve_profile
@@ -24,7 +26,7 @@ from .run_ops import (
     resume_run,
 )
 from .runtime import SupervisorRuntime
-from .state_store import default_state_root
+from .state_store import build_run_id, build_run_root, default_state_root, write_json
 from .worker import CodexExecWorkerBackend, DryRunWorkerBackend
 
 
@@ -68,6 +70,12 @@ def add_backend_args(parser: argparse.ArgumentParser) -> None:
         default=300.0,
         help="Seconds without completion before a worker is marked stalled; 0 disables stall timeout",
     )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=5.0,
+        help="Seconds between liveness heartbeats while a worker is running",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -94,6 +102,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--plan-only",
         action="store_true",
         help="Generate the planning preview only",
+    )
+    run_parser.add_argument(
+        "--detach",
+        action="store_true",
+        help="Launch the supervisor in the background and return immediately",
+    )
+    run_parser.add_argument(
+        "--detached-child",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    run_parser.add_argument(
+        "--run-id",
+        default="",
+        help=argparse.SUPPRESS,
     )
     add_backend_args(run_parser)
 
@@ -141,7 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     logs_parser.add_argument(
         "--kind",
-        choices=("events", "message", "stdout", "stderr", "result"),
+        choices=("events", "message", "stdout", "stderr", "result", "heartbeat"),
         default="events",
         help="Log kind to print",
     )
@@ -241,6 +264,7 @@ def build_runtime(args) -> SupervisorRuntime:
         state_root=Path(args.state_dir),
         isolation_mode=getattr(args, "isolation", "auto"),
         stall_timeout_seconds=getattr(args, "stall_timeout", 300.0),
+        heartbeat_interval_seconds=getattr(args, "heartbeat_interval", 5.0),
     )
 
 
@@ -255,6 +279,7 @@ def print_run_result(result) -> None:
     print(f"Plan version: {result.plan_version}")
     print(f"Isolation: {result.isolation_mode}")
     print(f"Stall timeout: {result.stall_timeout_seconds}")
+    print(f"Heartbeat interval: {result.heartbeat_interval_seconds}")
     if result.replan_required:
         print("Replan required: yes")
 
@@ -368,6 +393,7 @@ def main() -> int:
                 run_id=args.run_id,
                 isolation_mode=args.isolation,
                 stall_timeout_seconds=args.stall_timeout,
+                heartbeat_interval_seconds=args.heartbeat_interval,
             )
             if result is None:
                 print(f"Run `{args.run_id}` is already complete; nothing to resume.")
@@ -390,6 +416,7 @@ def main() -> int:
                 reason=args.reason,
                 isolation_mode=args.isolation,
                 stall_timeout_seconds=args.stall_timeout,
+                heartbeat_interval_seconds=args.heartbeat_interval,
             )
             print_run_result(result)
             return 0
@@ -477,8 +504,18 @@ def main() -> int:
         if args.plan_only:
             return 0
 
+        if args.detach and not args.detached_child:
+            return _spawn_detached_run(args, plan, profile)
+
         runtime = build_runtime(args)
-        result = runtime.execute(task=args.task, plan=plan, profile=profile)
+        result = runtime.execute(
+            task=args.task,
+            plan=plan,
+            profile=profile,
+            run_id_override=args.run_id,
+            detached=bool(args.detach or args.detached_child),
+            supervisor_pid=os.getpid() if args.detached_child else 0,
+        )
         print_run_result(result)
         return 0
     except (FileNotFoundError, ValueError) as exc:
@@ -496,6 +533,114 @@ def _repo_is_clean(repo_root: Path) -> bool:
         check=False,
     )
     return completed.returncode == 0 and not completed.stdout.strip()
+
+
+def _spawn_detached_run(args, plan, profile) -> int:
+    run_id = args.run_id or build_run_id(profile.repo_slug, plan.workflow)
+    state_root = Path(args.state_dir)
+    run_root = build_run_root(state_root, profile.repo_slug, run_id)
+    workers_dir = run_root / "workers"
+    worktrees_dir = run_root / "worktrees"
+    workers_dir.mkdir(parents=True, exist_ok=True)
+    worktrees_dir.mkdir(parents=True, exist_ok=True)
+    supervisor_log = run_root / "supervisor.log"
+    write_json(
+        run_root / "summary.json",
+        {
+            "run_id": run_id,
+            "repo_slug": profile.repo_slug,
+            "workflow": plan.workflow,
+            "mode": plan.mode,
+            "backend": args.backend,
+            "run_dir": str(run_root),
+            "parent_run_id": "",
+            "plan_version": 1,
+            "start_stage_index": 0,
+            "trigger": "new",
+            "trigger_reason": "",
+            "isolation_mode": args.isolation,
+            "stall_timeout_seconds": args.stall_timeout,
+            "heartbeat_interval_seconds": args.heartbeat_interval,
+            "detached": True,
+            "supervisor_pid": 0,
+            "status": "queued",
+            "stage_results": [],
+            "replan_required": False,
+            "active_stage_id": "",
+            "active_stage_execution": "",
+        },
+    )
+    write_json(
+        run_root / "plan.json",
+        {
+            "task": args.task,
+            "repo_root": str(profile.repo_root),
+            "profile_name": profile.profile_name,
+            "profile_path": str(profile.profile_path),
+            "backend": args.backend,
+            "parent_run_id": "",
+            "plan_version": 1,
+            "start_stage_index": 0,
+            "trigger": "new",
+            "trigger_reason": "",
+            "isolation_mode": args.isolation,
+            "stall_timeout_seconds": args.stall_timeout,
+            "heartbeat_interval_seconds": args.heartbeat_interval,
+            "plan": plan_to_dict(plan),
+        },
+    )
+    cmd = [
+        sys.executable,
+        "-m",
+        "codex_team.cli",
+        "run",
+        "--detached-child",
+        "--run-id",
+        run_id,
+        "--repo",
+        str(profile.repo_root),
+        "--backend",
+        args.backend,
+        "--state-dir",
+        str(state_root),
+        "--isolation",
+        args.isolation,
+        "--stall-timeout",
+        str(args.stall_timeout),
+        "--heartbeat-interval",
+        str(args.heartbeat_interval),
+    ]
+    if args.codex_bin != "codex":
+        cmd.extend(["--codex-bin", args.codex_bin])
+    if args.codex_model:
+        cmd.extend(["--codex-model", args.codex_model])
+    for extra in args.codex_extra_arg:
+        cmd.extend(["--codex-extra-arg", extra])
+    if args.force_team:
+        cmd.append("--force-team")
+    cmd.append(args.task)
+    env = dict(os.environ)
+    with supervisor_log.open("w", encoding="utf-8") as handle:
+        process = subprocess.Popen(
+            cmd,
+            cwd=str(profile.repo_root),
+            stdin=subprocess.DEVNULL,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    summary = json.loads((run_root / "summary.json").read_text(encoding="utf-8"))
+    summary["supervisor_pid"] = process.pid
+    write_json(run_root / "summary.json", summary)
+    print("")
+    print(f"Run ID: {run_id}")
+    print("Status: queued")
+    print(f"Backend: {args.backend}")
+    print(f"Run dir: {run_root}")
+    print(f"Supervisor PID: {process.pid}")
+    print("Detached: yes")
+    return 0
 
 
 if __name__ == "__main__":

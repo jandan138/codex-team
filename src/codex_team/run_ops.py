@@ -77,6 +77,11 @@ def render_status(loaded: LoadedRun) -> str:
     lines.append(f"Start stage index: {loaded.summary.get('start_stage_index', 0)}")
     lines.append(f"Isolation: {loaded.summary.get('isolation_mode', 'unknown')}")
     lines.append(f"Stall timeout: {loaded.summary.get('stall_timeout_seconds', 'unknown')}")
+    lines.append(f"Heartbeat interval: {loaded.summary.get('heartbeat_interval_seconds', 'unknown')}")
+    lines.append(f"Detached: {'yes' if loaded.summary.get('detached') else 'no'}")
+    supervisor_pid = loaded.summary.get("supervisor_pid", 0)
+    if supervisor_pid:
+        lines.append(f"Supervisor PID: {supervisor_pid}")
     lines.append(f"Replan required: {'yes' if loaded.summary.get('replan_required') else 'no'}")
     active_stage_id = loaded.summary.get("active_stage_id", "")
     if active_stage_id:
@@ -120,6 +125,7 @@ def resume_run(
     run_id: str,
     isolation_mode: str = "auto",
     stall_timeout_seconds: float = 300.0,
+    heartbeat_interval_seconds: float = 5.0,
 ) -> Optional[RunResult]:
     loaded = load_run(state_root, run_id)
     if loaded.summary["status"] == "completed":
@@ -132,6 +138,7 @@ def resume_run(
         state_root=state_root,
         isolation_mode=isolation_mode,
         stall_timeout_seconds=stall_timeout_seconds,
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
     )
     return runtime.execute(
         task=loaded.plan_record["task"],
@@ -152,6 +159,7 @@ def replan_run(
     reason: str = "manual replan",
     isolation_mode: str = "auto",
     stall_timeout_seconds: float = 300.0,
+    heartbeat_interval_seconds: float = 5.0,
 ) -> RunResult:
     loaded = load_run(state_root, run_id)
     task = task_override or loaded.plan_record["task"]
@@ -163,6 +171,7 @@ def replan_run(
         state_root=state_root,
         isolation_mode=isolation_mode,
         stall_timeout_seconds=stall_timeout_seconds,
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
     )
     return runtime.execute(
         task=task,
@@ -217,6 +226,7 @@ def render_worker_log(
         "stderr": "stderr.log",
         "message": "last_message.txt",
         "result": "result.json",
+        "heartbeat": "heartbeat.json",
     }
     path = worker_dir / name_map[kind]
     if not path.exists():

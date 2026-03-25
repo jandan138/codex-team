@@ -318,6 +318,64 @@ class CliTests(unittest.TestCase):
             self.assertEqual(message.returncode, 0)
             self.assertIn("worker message", message.stdout)
 
+    def test_logs_command_reads_worker_heartbeat(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            state_root = Path(temp_dir) / "state"
+            profile = resolve_profile(repo_root)
+            result = SupervisorRuntime(
+                backend=ScriptedWorkerBackend(
+                    {
+                        ("implement", "worker-a"): ScriptedOutcome(
+                            delay_seconds=0.15,
+                            summary="done",
+                            progress_interval_seconds=0.02,
+                        )
+                    }
+                ),
+                state_root=state_root,
+                stall_timeout_seconds=0.1,
+                heartbeat_interval_seconds=0.02,
+            ).execute(
+                task="agent team 写心跳日志",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = "/home/zhuzihou/dev/codex-team/src"
+            heartbeat = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "logs",
+                    "--state-dir",
+                    str(state_root),
+                    result.run_id,
+                    "--kind",
+                    "heartbeat",
+                    "--stage",
+                    "implement",
+                    "--worker",
+                    "worker-a",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(heartbeat.returncode, 0)
+            self.assertIn("kind", heartbeat.stdout)
+
     def test_merge_plan_command_prints_merge_summary(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             repo_root = Path(temp_dir) / "AutoFigure-Edit"
@@ -405,6 +463,63 @@ class CliTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0)
             self.assertIn("Isolation: worktree", completed.stdout)
             self.assertTrue(any(path.name == "smoke_worktree.json" for path in state_root.rglob("smoke_worktree.json")))
+
+    def test_detached_run_can_be_observed_with_status(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            state_root = Path(temp_dir) / "state"
+            repo_root.mkdir()
+            env = dict(os.environ)
+            env["PYTHONPATH"] = "/home/zhuzihou/dev/codex-team/src"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "run",
+                    "--backend",
+                    "dry-run",
+                    "--detach",
+                    "--state-dir",
+                    str(state_root),
+                    "--repo",
+                    str(repo_root),
+                    "agent team 后台执行一个小任务",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 0)
+            self.assertIn("Detached: yes", completed.stdout)
+            run_id_line = next(line for line in completed.stdout.splitlines() if line.startswith("Run ID: "))
+            run_id = run_id_line.split(": ", 1)[1]
+
+            deadline = time.time() + 10.0
+            latest_status = ""
+            while time.time() < deadline:
+                status = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "codex_team.cli",
+                        "status",
+                        "--state-dir",
+                        str(state_root),
+                        run_id,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=env,
+                )
+                latest_status = status.stdout
+                if "Status: completed" in latest_status:
+                    break
+                time.sleep(0.1)
+            self.assertIn("Status: completed", latest_status)
+            self.assertIn("Detached: yes", latest_status)
 
     def test_resume_command_uses_failed_run(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

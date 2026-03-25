@@ -3,8 +3,11 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import queue
 import subprocess
-from typing import Dict, Iterable, Optional, Protocol, Sequence, Tuple
+import threading
+import time
+from typing import Callable, Dict, Iterable, Optional, Protocol, Sequence, Tuple
 
 from .contracts import Plan, Stage, WorkerSpec
 
@@ -54,14 +57,26 @@ class WorkerResult:
 class WorkerBackend(Protocol):
     name: str
 
-    def run(self, request: WorkerRequest, stall_timeout_seconds: float = 0.0) -> WorkerResult:
+    def run(
+        self,
+        request: WorkerRequest,
+        stall_timeout_seconds: float = 0.0,
+        heartbeat_interval_seconds: float = 5.0,
+        heartbeat_callback: Optional[Callable[[Dict[str, object]], None]] = None,
+    ) -> WorkerResult:
         ...
 
 
 class DryRunWorkerBackend:
     name = "dry-run"
 
-    def run(self, request: WorkerRequest, stall_timeout_seconds: float = 0.0) -> WorkerResult:
+    def run(
+        self,
+        request: WorkerRequest,
+        stall_timeout_seconds: float = 0.0,
+        heartbeat_interval_seconds: float = 5.0,
+        heartbeat_callback: Optional[Callable[[Dict[str, object]], None]] = None,
+    ) -> WorkerResult:
         started_at = _utcnow()
         summary = (
             f"Simulated {request.worker.role} for stage `{request.stage.stage_id}`: "
@@ -90,6 +105,7 @@ class ScriptedOutcome:
     summary: str = ""
     delay_seconds: float = 0.0
     error: str = ""
+    progress_interval_seconds: float = 0.0
 
 
 class ScriptedWorkerBackend:
@@ -98,36 +114,70 @@ class ScriptedWorkerBackend:
     def __init__(self, outcomes: Dict[Tuple[str, str], ScriptedOutcome]):
         self._outcomes = outcomes
 
-    def run(self, request: WorkerRequest, stall_timeout_seconds: float = 0.0) -> WorkerResult:
-        import time
-
+    def run(
+        self,
+        request: WorkerRequest,
+        stall_timeout_seconds: float = 0.0,
+        heartbeat_interval_seconds: float = 5.0,
+        heartbeat_callback: Optional[Callable[[Dict[str, object]], None]] = None,
+    ) -> WorkerResult:
         key = (request.stage.stage_id, request.worker.role)
         outcome = self._outcomes.get(key, ScriptedOutcome())
         started_at = _utcnow()
-        if stall_timeout_seconds and outcome.delay_seconds > stall_timeout_seconds:
-            time.sleep(stall_timeout_seconds)
-            stalled_summary = (
-                f"Scripted {request.worker.role} stalled after {stall_timeout_seconds:.2f}s "
-                f"in stage `{request.stage.stage_id}`."
-            )
-            output_path = request.worker_output_dir / "last_message.txt"
-            output_path.write_text(stalled_summary + "\n", encoding="utf-8")
-            ended_at = _utcnow()
-            return WorkerResult(
-                stage_id=request.stage.stage_id,
-                role=request.worker.role,
-                status="stalled",
-                summary=stalled_summary,
-                started_at=started_at,
-                ended_at=ended_at,
-                output_message_path=str(output_path),
-                workspace_root=str(request.workspace_root),
-                workspace_mode=request.workspace_mode,
-                workspace_note=request.workspace_note,
-                error=f"stalled after {stall_timeout_seconds:.2f}s",
-            )
-        if outcome.delay_seconds > 0:
-            time.sleep(outcome.delay_seconds)
+        start_monotonic = time.monotonic()
+        last_progress_at = start_monotonic
+        last_liveness_at = start_monotonic
+        last_progress_emit_at = start_monotonic
+        while True:
+            now = time.monotonic()
+            elapsed = now - start_monotonic
+            if elapsed >= outcome.delay_seconds:
+                break
+            if heartbeat_callback and heartbeat_interval_seconds and now - last_liveness_at >= heartbeat_interval_seconds:
+                heartbeat_callback(
+                    {
+                        "kind": "liveness",
+                        "elapsed_seconds": elapsed,
+                        "note": "scripted worker is still running",
+                    }
+                )
+                last_liveness_at = now
+            if (
+                heartbeat_callback
+                and outcome.progress_interval_seconds > 0
+                and now - last_progress_emit_at >= outcome.progress_interval_seconds
+            ):
+                heartbeat_callback(
+                    {
+                        "kind": "progress",
+                        "elapsed_seconds": elapsed,
+                        "note": "scripted worker emitted a progress heartbeat",
+                    }
+                )
+                last_progress_emit_at = now
+                last_progress_at = now
+            if stall_timeout_seconds and now - last_progress_at > stall_timeout_seconds:
+                stalled_summary = (
+                    f"Scripted {request.worker.role} stalled after {stall_timeout_seconds:.2f}s "
+                    f"in stage `{request.stage.stage_id}`."
+                )
+                output_path = request.worker_output_dir / "last_message.txt"
+                output_path.write_text(stalled_summary + "\n", encoding="utf-8")
+                ended_at = _utcnow()
+                return WorkerResult(
+                    stage_id=request.stage.stage_id,
+                    role=request.worker.role,
+                    status="stalled",
+                    summary=stalled_summary,
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    output_message_path=str(output_path),
+                    workspace_root=str(request.workspace_root),
+                    workspace_mode=request.workspace_mode,
+                    workspace_note=request.workspace_note,
+                    error=f"stalled after {stall_timeout_seconds:.2f}s",
+                )
+            time.sleep(min(0.05, max(outcome.delay_seconds - elapsed, 0.05)))
         summary = outcome.summary or (
             f"Scripted {request.worker.role} finished stage `{request.stage.stage_id}` "
             f"with status {outcome.status}."
@@ -163,7 +213,13 @@ class CodexExecWorkerBackend:
         self._model = model
         self._extra_args = tuple(extra_args or ())
 
-    def run(self, request: WorkerRequest, stall_timeout_seconds: float = 0.0) -> WorkerResult:
+    def run(
+        self,
+        request: WorkerRequest,
+        stall_timeout_seconds: float = 0.0,
+        heartbeat_interval_seconds: float = 5.0,
+        heartbeat_callback: Optional[Callable[[Dict[str, object]], None]] = None,
+    ) -> WorkerResult:
         prompt = build_worker_prompt(request)
         started_at = _utcnow()
         stdout_path = request.worker_output_dir / "stdout.log"
@@ -177,13 +233,94 @@ class CodexExecWorkerBackend:
             stderr=subprocess.PIPE,
             text=True,
         )
+        stdout_queue: "queue.Queue[Tuple[str, str]]" = queue.Queue()
+        stderr_queue: "queue.Queue[Tuple[str, str]]" = queue.Queue()
+        stdout_chunks = []
+        stderr_chunks = []
+        stdout_bytes = 0
+        stderr_bytes = 0
+        stalled = False
+        start_monotonic = time.monotonic()
+        last_progress_at = start_monotonic
+        last_liveness_at = start_monotonic
+
+        stdout_thread = threading.Thread(
+            target=_stream_reader,
+            args=(process.stdout, "stdout", stdout_queue),
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=_stream_reader,
+            args=(process.stderr, "stderr", stderr_queue),
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
         try:
-            stdout_text, stderr_text = process.communicate(timeout=stall_timeout_seconds or None)
-            stalled = False
-        except subprocess.TimeoutExpired:
-            process.kill()
-            stdout_text, stderr_text = process.communicate()
-            stalled = True
+            while True:
+                now = time.monotonic()
+                progress_seen = False
+                for event_queue in (stdout_queue, stderr_queue):
+                    while True:
+                        try:
+                            stream_name, chunk = event_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        progress_seen = True
+                        if stream_name == "stdout":
+                            stdout_chunks.append(chunk)
+                            stdout_bytes += len(chunk.encode("utf-8"))
+                        else:
+                            stderr_chunks.append(chunk)
+                            stderr_bytes += len(chunk.encode("utf-8"))
+                if progress_seen:
+                    last_progress_at = now
+                    if heartbeat_callback:
+                        heartbeat_callback(
+                            {
+                                "kind": "progress",
+                                "elapsed_seconds": now - start_monotonic,
+                                "note": "worker emitted stdout/stderr output",
+                                "stdout_bytes": stdout_bytes,
+                                "stderr_bytes": stderr_bytes,
+                            }
+                        )
+                if heartbeat_callback and heartbeat_interval_seconds and now - last_liveness_at >= heartbeat_interval_seconds:
+                    heartbeat_callback(
+                        {
+                            "kind": "liveness",
+                            "elapsed_seconds": now - start_monotonic,
+                            "note": "worker process is still alive",
+                            "stdout_bytes": stdout_bytes,
+                            "stderr_bytes": stderr_bytes,
+                        }
+                    )
+                    last_liveness_at = now
+                if stall_timeout_seconds and now - last_progress_at > stall_timeout_seconds:
+                    process.kill()
+                    stalled = True
+                    break
+                if process.poll() is not None:
+                    break
+                time.sleep(0.1)
+        finally:
+            process.wait()
+            stdout_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=1.0)
+            for event_queue in (stdout_queue, stderr_queue):
+                while True:
+                    try:
+                        stream_name, chunk = event_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if stream_name == "stdout":
+                        stdout_chunks.append(chunk)
+                        stdout_bytes += len(chunk.encode("utf-8"))
+                    else:
+                        stderr_chunks.append(chunk)
+                        stderr_bytes += len(chunk.encode("utf-8"))
+        stdout_text = "".join(stdout_chunks)
+        stderr_text = "".join(stderr_chunks)
         stdout_path.write_text(stdout_text, encoding="utf-8")
         stderr_path.write_text(stderr_text, encoding="utf-8")
         if output_message_path.exists():
@@ -302,3 +439,15 @@ def _format_scope(items: Sequence[str], default: str) -> str:
     if not items:
         return default
     return "\n".join(f"- {item}" for item in items)
+
+
+def _stream_reader(pipe, stream_name: str, event_queue) -> None:
+    if pipe is None:
+        return
+    try:
+        for line in iter(pipe.readline, ""):
+            if not line:
+                break
+            event_queue.put((stream_name, line))
+    finally:
+        pipe.close()
