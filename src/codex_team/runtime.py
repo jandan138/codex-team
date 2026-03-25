@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional
+
+from .contracts import Plan, Stage, WorkerSpec, plan_to_dict
+from .profiles import ProfileResolution
+from .state_store import (
+    append_event,
+    create_run_paths,
+    default_state_root,
+    write_json,
+    write_worker_record,
+)
+from .worker import WorkerBackend, WorkerRequest, WorkerResult
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class StageResult:
+    stage_id: str
+    execution: str
+    status: str
+    worker_results: tuple[WorkerResult, ...]
+
+    def to_dict(self) -> Dict[str, object]:
+        payload = asdict(self)
+        payload["worker_results"] = [result.to_dict() for result in self.worker_results]
+        return payload
+
+
+@dataclass(frozen=True)
+class RunResult:
+    run_id: str
+    status: str
+    repo_slug: str
+    workflow: str
+    mode: str
+    backend: str
+    run_dir: str
+    stage_results: tuple[StageResult, ...]
+    replan_required: bool
+
+    def to_dict(self) -> Dict[str, object]:
+        payload = asdict(self)
+        payload["stage_results"] = [result.to_dict() for result in self.stage_results]
+        return payload
+
+
+class SupervisorRuntime:
+    def __init__(self, backend: WorkerBackend, state_root: Optional[Path] = None):
+        self._backend = backend
+        self._state_root = state_root or default_state_root()
+
+    def execute(self, task: str, plan: Plan, profile: ProfileResolution) -> RunResult:
+        run_paths = create_run_paths(self._state_root, plan.repo_slug, plan.workflow)
+        write_json(
+            run_paths.plan_path,
+            {
+                "task": task,
+                "repo_root": str(profile.repo_root),
+                "profile_name": profile.profile_name,
+                "profile_path": str(profile.profile_path),
+                "backend": self._backend.name,
+                "plan": plan_to_dict(plan),
+            },
+        )
+        append_event(
+            run_paths.events_path,
+            "run_started",
+            {
+                "run_id": run_paths.run_id,
+                "workflow": plan.workflow,
+                "mode": plan.mode,
+                "backend": self._backend.name,
+            },
+        )
+
+        stage_results: List[StageResult] = []
+        run_status = "completed"
+        replan_required = False
+
+        for stage in plan.stages:
+            stage_result = self._execute_stage(run_paths, task, plan, profile, stage)
+            stage_results.append(stage_result)
+            if stage_result.status != "completed":
+                run_status = "failed"
+                replan_required = True
+                append_event(
+                    run_paths.events_path,
+                    "replan_required",
+                    {
+                        "stage_id": stage.stage_id,
+                        "reason": "worker failure or stall",
+                    },
+                )
+                break
+
+        result = RunResult(
+            run_id=run_paths.run_id,
+            status=run_status,
+            repo_slug=plan.repo_slug,
+            workflow=plan.workflow,
+            mode=plan.mode,
+            backend=self._backend.name,
+            run_dir=str(run_paths.root),
+            stage_results=tuple(stage_results),
+            replan_required=replan_required,
+        )
+        append_event(
+            run_paths.events_path,
+            "run_finished",
+            {
+                "status": run_status,
+                "replan_required": replan_required,
+            },
+        )
+        write_json(run_paths.summary_path, result.to_dict())
+        return result
+
+    def _execute_stage(
+        self,
+        run_paths,
+        task: str,
+        plan: Plan,
+        profile: ProfileResolution,
+        stage: Stage,
+    ) -> StageResult:
+        append_event(
+            run_paths.events_path,
+            "stage_started",
+            {
+                "stage_id": stage.stage_id,
+                "execution": stage.execution,
+                "workers": [worker.role for worker in stage.workers],
+            },
+        )
+        if stage.execution == "parallel":
+            append_event(
+                run_paths.events_path,
+                "stage_waiting_barrier",
+                {
+                    "stage_id": stage.stage_id,
+                    "barrier": stage.barrier,
+                },
+            )
+            worker_results = self._execute_parallel_workers(run_paths, task, plan, profile, stage)
+        else:
+            worker_results = self._execute_serial_workers(run_paths, task, plan, profile, stage)
+
+        stage_status = "completed"
+        if any(result.status != "completed" for result in worker_results):
+            stage_status = "failed"
+        append_event(
+            run_paths.events_path,
+            "stage_finished",
+            {
+                "stage_id": stage.stage_id,
+                "status": stage_status,
+            },
+        )
+        return StageResult(
+            stage_id=stage.stage_id,
+            execution=stage.execution,
+            status=stage_status,
+            worker_results=tuple(worker_results),
+        )
+
+    def _execute_serial_workers(
+        self,
+        run_paths,
+        task: str,
+        plan: Plan,
+        profile: ProfileResolution,
+        stage: Stage,
+    ) -> List[WorkerResult]:
+        worker_results: List[WorkerResult] = []
+        for worker in stage.workers:
+            result = self._run_worker(run_paths, task, plan, profile, stage, worker)
+            worker_results.append(result)
+            if result.status != "completed":
+                break
+        return worker_results
+
+    def _execute_parallel_workers(
+        self,
+        run_paths,
+        task: str,
+        plan: Plan,
+        profile: ProfileResolution,
+        stage: Stage,
+    ) -> List[WorkerResult]:
+        if not stage.workers:
+            return []
+        results_by_role: Dict[str, WorkerResult] = {}
+        with ThreadPoolExecutor(max_workers=len(stage.workers)) as executor:
+            future_map = {
+                executor.submit(self._run_worker, run_paths, task, plan, profile, stage, worker): worker
+                for worker in stage.workers
+            }
+            for future in as_completed(future_map):
+                result = future.result()
+                results_by_role[result.role] = result
+        return [results_by_role[worker.role] for worker in stage.workers]
+
+    def _run_worker(
+        self,
+        run_paths,
+        task: str,
+        plan: Plan,
+        profile: ProfileResolution,
+        stage: Stage,
+        worker: WorkerSpec,
+    ) -> WorkerResult:
+        worker_dir = run_paths.workers_dir / f"{stage.stage_id}__{worker.role}"
+        worker_dir.mkdir(parents=True, exist_ok=True)
+        append_event(
+            run_paths.events_path,
+            "worker_started",
+            {
+                "stage_id": stage.stage_id,
+                "role": worker.role,
+            },
+        )
+        request = WorkerRequest(
+            run_id=run_paths.run_id,
+            repo_root=profile.repo_root,
+            profile_path=profile.profile_path,
+            task=task,
+            workflow=plan.workflow,
+            plan=plan,
+            stage=stage,
+            worker=worker,
+            worker_output_dir=worker_dir,
+        )
+        try:
+            result = self._backend.run(request)
+        except Exception as exc:  # pragma: no cover - defensive conversion
+            failed_note = worker_dir / "last_message.txt"
+            failed_summary = f"Worker `{worker.role}` crashed: {exc}"
+            failed_note.write_text(failed_summary + "\n", encoding="utf-8")
+            result = WorkerResult(
+                stage_id=stage.stage_id,
+                role=worker.role,
+                status="failed",
+                summary=failed_summary,
+                started_at=_utcnow(),
+                ended_at=_utcnow(),
+                output_message_path=str(failed_note),
+                error=str(exc),
+            )
+        write_worker_record(worker_dir / "result.json", result.to_dict())
+        append_event(
+            run_paths.events_path,
+            "worker_finished",
+            {
+                "stage_id": stage.stage_id,
+                "role": worker.role,
+                "status": result.status,
+            },
+        )
+        return result

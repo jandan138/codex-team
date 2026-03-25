@@ -1,0 +1,100 @@
+# Process Spec
+
+This document defines the baseline behavior for `codex-team`.
+
+## Entry model
+
+- `codex-team` is a separate command from native `codex`.
+- Native `codex` remains the base execution engine.
+- `codex-team` owns planning, routing, waiting policy, stage barriers, and replanning.
+
+## Trigger rules
+
+1. If the user explicitly says `agent team`, force team mode even for a tiny task.
+2. Otherwise classify the task as trivial or non-trivial.
+3. Trivial tasks stay in single-agent mode.
+4. Non-trivial tasks enter team mode.
+
+## Planner-first rule
+
+When a task enters team mode, the lead-planner must:
+
+1. classify the workflow
+2. choose serial vs parallel stages
+3. assign role ownership per stage
+4. assign write scope per worker
+5. define validation commands
+6. define the barrier/wait behavior
+7. define when replanning is allowed
+
+No worker may start before the plan preview exists.
+
+## Preview-before-execute rule
+
+Every team-mode task must show a short plan preview before execution.
+
+The preview must include:
+
+- mode
+- reason
+- workflow
+- stages
+- parallelism summary
+- write ownership summary
+- wait strategy
+
+## Parallelism rule
+
+- Parallelism is decided by the lead-planner during planning.
+- Workers do not spawn their own workers.
+- The execution graph may only change through replanning.
+- Parallel workers must have non-overlapping write scopes.
+
+## Waiting rule
+
+- The default policy is patient wait.
+- Slow workers are not terminated just for being slow.
+- A worker may be interrupted only for failure, stall, dependency invalidation, or operator override.
+- Barrier stages do not advance until required workers complete.
+
+## Replanning rule
+
+Replanning is allowed only when:
+
+- a worker fails
+- a worker stalls
+- a required assumption becomes invalid
+- a barrier cannot close because the plan was wrong
+
+Replanning authority belongs to the lead-planner only.
+
+## State model
+
+Each run will eventually record:
+
+- plan
+- stage status
+- worker status
+- validation results
+- risks and open items
+
+Recommended runtime states:
+
+- `queued`
+- `running`
+- `waiting_barrier`
+- `completed`
+- `failed`
+- `stalled`
+- `replanning`
+
+## Phase-2 runtime behavior
+
+The phase-2 supervisor runtime now enforces:
+
+1. serial stages execute workers in order
+2. parallel stages run workers concurrently
+3. barrier stages wait for all planned workers
+4. failed stages stop later stages
+5. failures mark the run as `failed` and set `replan_required`
+6. run artifacts are written under the configured runtime state directory
