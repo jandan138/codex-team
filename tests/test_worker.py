@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import os
 import stat
 import tempfile
 import textwrap
@@ -56,6 +55,9 @@ class WorkerBackendTests(unittest.TestCase):
             request = WorkerRequest(
                 run_id="run_test",
                 repo_root=repo_root,
+                workspace_root=repo_root,
+                workspace_mode="source",
+                workspace_note="test",
                 profile_path=profile_path,
                 default_profile_path=default_profile_path,
                 task="test task",
@@ -73,6 +75,61 @@ class WorkerBackendTests(unittest.TestCase):
             self.assertTrue((worker_output_dir / "stdout.log").exists())
             self.assertTrue((worker_output_dir / "stderr.log").exists())
             self.assertTrue((worker_output_dir / "last_message.txt").exists())
+
+    def test_codex_exec_backend_marks_stalled_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            repo_root = temp / "repo"
+            repo_root.mkdir()
+            profile_path = temp / "profile" / ".codex"
+            default_profile_path = temp / "default" / ".codex"
+            (profile_path / "agents").mkdir(parents=True)
+            (default_profile_path / "agents").mkdir(parents=True)
+            (default_profile_path / "agents" / "worker-a.md").write_text(
+                "# worker-a\n\nTest role contract.\n",
+                encoding="utf-8",
+            )
+            fake_codex = temp / "fake-codex-slow"
+            fake_codex.write_text(
+                textwrap.dedent(
+                    """\
+                    #!/usr/bin/env python3
+                    import time
+                    time.sleep(1.0)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+            worker_output_dir = temp / "worker"
+            worker_output_dir.mkdir()
+            plan = Plan(
+                mode="single",
+                reason="test",
+                workflow="feature",
+                repo_slug="repo",
+                stages=(Stage("solo", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                wait_strategy="none",
+                replanning_rule="none",
+            )
+            request = WorkerRequest(
+                run_id="run_test",
+                repo_root=repo_root,
+                workspace_root=repo_root,
+                workspace_mode="source",
+                workspace_note="test",
+                profile_path=profile_path,
+                default_profile_path=default_profile_path,
+                task="test task",
+                workflow="feature",
+                plan=plan,
+                stage=plan.stages[0],
+                worker=plan.stages[0].workers[0],
+                worker_output_dir=worker_output_dir,
+            )
+            result = CodexExecWorkerBackend(codex_bin=str(fake_codex)).run(request, stall_timeout_seconds=0.05)
+            self.assertEqual(result.status, "stalled")
+            self.assertIn("stalled", result.error)
 
 
 if __name__ == "__main__":

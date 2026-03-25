@@ -127,3 +127,23 @@ verification against a read-only or low-risk task and confirm:
 1. the worker process exits successfully
 2. the final worker message is persisted
 3. `status` and `logs` can read the resulting run artifacts
+
+## Phase-5 workspace isolation behavior
+
+Phase 5 adds per-worker workspace selection:
+
+1. `none` runs workers in the source repository
+2. `auto` keeps single-agent runs in the source repository and prefers worktree isolation for team runs
+3. `worktree` attempts to create a detached git worktree for each worker
+4. if the source repository is dirty, worktree isolation must fall back to the source repository and emit an explicit note
+5. worker metadata must record the chosen workspace mode and path
+
+## Phase-5 stall detection behavior
+
+Phase 5 adds timeout-based stall detection:
+
+1. each worker may be given a stall timeout
+2. if the worker exceeds the timeout, it becomes `stalled`
+3. a `stalled` worker makes the stage `stalled`
+4. a `stalled` stage makes the run resumable and replannable
+5. the stall outcome must be visible in summary, events, and worker result artifacts

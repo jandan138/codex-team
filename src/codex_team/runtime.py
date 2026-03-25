@@ -16,6 +16,7 @@ from .state_store import (
     write_worker_record,
 )
 from .worker import WorkerBackend, WorkerRequest, WorkerResult
+from .workspace import select_workspace
 
 
 def _utcnow() -> str:
@@ -49,6 +50,8 @@ class RunResult:
     start_stage_index: int
     trigger: str
     trigger_reason: str
+    isolation_mode: str
+    stall_timeout_seconds: float
     stage_results: tuple[StageResult, ...]
     replan_required: bool
 
@@ -59,9 +62,17 @@ class RunResult:
 
 
 class SupervisorRuntime:
-    def __init__(self, backend: WorkerBackend, state_root: Optional[Path] = None):
+    def __init__(
+        self,
+        backend: WorkerBackend,
+        state_root: Optional[Path] = None,
+        isolation_mode: str = "auto",
+        stall_timeout_seconds: float = 300.0,
+    ):
         self._backend = backend
         self._state_root = state_root or default_state_root()
+        self._isolation_mode = isolation_mode
+        self._stall_timeout_seconds = stall_timeout_seconds
 
     def execute(
         self,
@@ -87,6 +98,8 @@ class SupervisorRuntime:
             "start_stage_index": start_stage_index,
             "trigger": trigger,
             "trigger_reason": trigger_reason,
+            "isolation_mode": self._isolation_mode,
+            "stall_timeout_seconds": self._stall_timeout_seconds,
         }
         write_json(
             run_paths.plan_path,
@@ -101,6 +114,8 @@ class SupervisorRuntime:
                 "start_stage_index": start_stage_index,
                 "trigger": trigger,
                 "trigger_reason": trigger_reason,
+                "isolation_mode": self._isolation_mode,
+                "stall_timeout_seconds": self._stall_timeout_seconds,
                 "plan": plan_to_dict(plan),
             },
         )
@@ -128,6 +143,8 @@ class SupervisorRuntime:
                 "start_stage_index": start_stage_index,
                 "trigger": trigger,
                 "trigger_reason": trigger_reason,
+                "isolation_mode": self._isolation_mode,
+                "stall_timeout_seconds": self._stall_timeout_seconds,
             },
         )
 
@@ -152,7 +169,7 @@ class SupervisorRuntime:
             )
             stage_result = self._execute_stage(run_paths, task, plan, profile, stage)
             stage_results.append(stage_result)
-            interim_status = "failed" if stage_result.status != "completed" else "running"
+            interim_status = stage_result.status if stage_result.status != "completed" else "running"
             write_json(
                 run_paths.summary_path,
                 {
@@ -165,7 +182,7 @@ class SupervisorRuntime:
                 },
             )
             if stage_result.status != "completed":
-                run_status = "failed"
+                run_status = stage_result.status
                 replan_required = True
                 append_event(
                     run_paths.events_path,
@@ -190,6 +207,8 @@ class SupervisorRuntime:
             start_stage_index=start_stage_index,
             trigger=trigger,
             trigger_reason=trigger_reason,
+            isolation_mode=self._isolation_mode,
+            stall_timeout_seconds=self._stall_timeout_seconds,
             stage_results=tuple(stage_results),
             replan_required=replan_required,
         )
@@ -242,7 +261,9 @@ class SupervisorRuntime:
             worker_results = self._execute_serial_workers(run_paths, task, plan, profile, stage)
 
         stage_status = "completed"
-        if any(result.status != "completed" for result in worker_results):
+        if any(result.status == "stalled" for result in worker_results):
+            stage_status = "stalled"
+        elif any(result.status != "completed" for result in worker_results):
             stage_status = "failed"
         append_event(
             run_paths.events_path,
@@ -305,8 +326,27 @@ class SupervisorRuntime:
         stage: Stage,
         worker: WorkerSpec,
     ) -> WorkerResult:
+        workspace = select_workspace(
+            repo_root=profile.repo_root,
+            worktrees_root=run_paths.worktrees_dir,
+            stage_id=stage.stage_id,
+            role=worker.role,
+            isolation_mode=self._isolation_mode,
+            plan_mode=plan.mode,
+        )
         worker_dir = run_paths.workers_dir / f"{stage.stage_id}__{worker.role}"
         worker_dir.mkdir(parents=True, exist_ok=True)
+        append_event(
+            run_paths.events_path,
+            "worker_workspace_selected",
+            {
+                "stage_id": stage.stage_id,
+                "role": worker.role,
+                "workspace_root": str(workspace.root),
+                "workspace_mode": workspace.mode,
+                "workspace_note": workspace.note,
+            },
+        )
         append_event(
             run_paths.events_path,
             "worker_started",
@@ -318,6 +358,9 @@ class SupervisorRuntime:
         request = WorkerRequest(
             run_id=run_paths.run_id,
             repo_root=profile.repo_root,
+            workspace_root=workspace.root,
+            workspace_mode=workspace.mode,
+            workspace_note=workspace.note,
             profile_path=profile.profile_path,
             default_profile_path=profile.default_profile_path,
             task=task,
@@ -328,7 +371,7 @@ class SupervisorRuntime:
             worker_output_dir=worker_dir,
         )
         try:
-            result = self._backend.run(request)
+            result = self._backend.run(request, stall_timeout_seconds=self._stall_timeout_seconds)
         except Exception as exc:  # pragma: no cover - defensive conversion
             failed_note = worker_dir / "last_message.txt"
             failed_summary = f"Worker `{worker.role}` crashed: {exc}"
@@ -341,6 +384,9 @@ class SupervisorRuntime:
                 started_at=_utcnow(),
                 ended_at=_utcnow(),
                 output_message_path=str(failed_note),
+                workspace_root=str(workspace.root),
+                workspace_mode=workspace.mode,
+                workspace_note=workspace.note,
                 error=str(exc),
             )
         write_worker_record(worker_dir / "result.json", result.to_dict())

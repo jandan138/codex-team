@@ -7,7 +7,7 @@ target repository and without replacing the native `codex` command.
 
 ## Current scope
 
-This repository currently implements the process specification layer and the phase-4
+This repository currently implements the process specification layer and the phase-5
 supervisor runtime:
 
 - a standalone `codex-team` launcher skeleton
@@ -19,6 +19,8 @@ supervisor runtime:
 - pluggable worker backends (`dry-run`, `codex`, and test-only scripted backend)
 - persisted lifecycle commands: `status`, `resume`, `replan`
 - observability commands: `status --latest`, `watch`, and `logs`
+- configurable workspace isolation (`auto`, `none`, `worktree`)
+- stall detection via per-worker timeout
 - default policies for mode selection, waiting, replanning, and write ownership
 - a project-specific profile for `AutoFigure-Edit`
 
@@ -109,6 +111,27 @@ Then inspect the resulting run:
 codex-team status --latest --repo /home/zhuzihou/dev/codex-team --state-dir /tmp/codex-team-state
 codex-team logs --latest --repo /home/zhuzihou/dev/codex-team --state-dir /tmp/codex-team-state --kind message
 ```
+
+## Phase-5 isolation and stall control
+
+Use worktree isolation and stall timeout controls like this:
+
+```bash
+codex-team run \
+  --backend codex \
+  --isolation worktree \
+  --stall-timeout 120 \
+  --repo /home/zhuzihou/dev/codex-team \
+  "agent team 调研当前仓库是否存在 tests 目录，只用两句话总结"
+```
+
+Rules:
+
+- `auto`: use source repo for single-agent runs; prefer worktree for team runs when safe
+- `none`: always run in the source repo
+- `worktree`: attempt worktree isolation for each worker
+- if the source repo is dirty, worktree mode falls back to the source repo and records a note in events and worker metadata
+- if a worker exceeds `--stall-timeout`, it is marked `stalled`, the run becomes resumable/replannable, and later stages do not execute
 
 ## Documents
 

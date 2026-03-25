@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 import unittest
@@ -11,14 +12,35 @@ from codex_team.planner import build_plan
 from codex_team.profiles import resolve_profile
 from codex_team.run_ops import replan_run, resume_run
 from codex_team.runtime import SupervisorRuntime
-from codex_team.worker import ScriptedOutcome, ScriptedWorkerBackend
+from codex_team.worker import ScriptedOutcome, ScriptedWorkerBackend, WorkerResult
 
 
 class CrashingBackend:
     name = "crashing"
 
-    def run(self, request):
+    def run(self, request, stall_timeout_seconds=0.0):
         raise RuntimeError("backend exploded")
+
+
+class InspectingBackend:
+    name = "inspect"
+
+    def __init__(self):
+        self.requests = []
+
+    def run(self, request, stall_timeout_seconds=0.0):
+        self.requests.append((request, stall_timeout_seconds))
+        return WorkerResult(
+            stage_id=request.stage.stage_id,
+            role=request.worker.role,
+            status="completed",
+            summary="inspected",
+            started_at="t0",
+            ended_at="t1",
+            workspace_root=str(request.workspace_root),
+            workspace_mode=request.workspace_mode,
+            workspace_note=request.workspace_note,
+        )
 
 
 class RuntimeTests(unittest.TestCase):
@@ -256,6 +278,107 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(replanned.parent_run_id, first_run.run_id)
             self.assertEqual(replanned.plan_version, 2)
             self.assertEqual(replanned.trigger, "replan")
+
+    def test_worktree_isolation_creates_separate_workspace_for_clean_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            (repo_root / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+
+            profile = resolve_profile(repo_root)
+            backend = InspectingBackend()
+            result = SupervisorRuntime(
+                backend=backend,
+                state_root=Path(temp_dir) / "state",
+                isolation_mode="worktree",
+            ).execute(
+                task="agent team implement feature",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            request, _ = backend.requests[0]
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(request.workspace_mode, "worktree")
+            self.assertNotEqual(request.workspace_root, repo_root)
+            self.assertTrue((request.workspace_root / ".git").exists())
+
+    def test_worktree_isolation_falls_back_when_repo_is_dirty(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            tracked = repo_root / "tracked.txt"
+            tracked.write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "tracked.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+            tracked.write_text("dirty\n", encoding="utf-8")
+
+            profile = resolve_profile(repo_root)
+            backend = InspectingBackend()
+            SupervisorRuntime(
+                backend=backend,
+                state_root=Path(temp_dir) / "state",
+                isolation_mode="worktree",
+            ).execute(
+                task="agent team implement feature",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            request, _ = backend.requests[0]
+            self.assertEqual(request.workspace_mode, "source")
+            self.assertIn("dirty", request.workspace_note)
+
+    def test_stall_timeout_marks_worker_stalled(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            profile = resolve_profile(repo_root)
+            result = SupervisorRuntime(
+                backend=ScriptedWorkerBackend(
+                    {("implement", "worker-a"): ScriptedOutcome(delay_seconds=0.2, summary="too slow")}
+                ),
+                state_root=Path(temp_dir) / "state",
+                stall_timeout_seconds=0.05,
+            ).execute(
+                task="agent team do work",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            self.assertEqual(result.status, "stalled")
+            self.assertTrue(result.replan_required)
+            self.assertEqual(result.stage_results[0].status, "stalled")
+            self.assertEqual(result.stage_results[0].worker_results[0].status, "stalled")
 
 
 if __name__ == "__main__":

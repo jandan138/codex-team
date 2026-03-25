@@ -75,6 +75,8 @@ def render_status(loaded: LoadedRun) -> str:
         lines.append(f"Parent run: {parent_run_id}")
     lines.append(f"Plan version: {loaded.summary.get('plan_version', 1)}")
     lines.append(f"Start stage index: {loaded.summary.get('start_stage_index', 0)}")
+    lines.append(f"Isolation: {loaded.summary.get('isolation_mode', 'unknown')}")
+    lines.append(f"Stall timeout: {loaded.summary.get('stall_timeout_seconds', 'unknown')}")
     lines.append(f"Replan required: {'yes' if loaded.summary.get('replan_required') else 'no'}")
     active_stage_id = loaded.summary.get("active_stage_id", "")
     if active_stage_id:
@@ -112,14 +114,25 @@ def compute_resume_stage_index(loaded: LoadedRun) -> Optional[int]:
     return None
 
 
-def resume_run(state_root: Path, backend: WorkerBackend, run_id: str) -> Optional[RunResult]:
+def resume_run(
+    state_root: Path,
+    backend: WorkerBackend,
+    run_id: str,
+    isolation_mode: str = "auto",
+    stall_timeout_seconds: float = 300.0,
+) -> Optional[RunResult]:
     loaded = load_run(state_root, run_id)
     if loaded.summary["status"] == "completed":
         return None
     start_stage_index = compute_resume_stage_index(loaded)
     if start_stage_index is None:
         return None
-    runtime = SupervisorRuntime(backend=backend, state_root=state_root)
+    runtime = SupervisorRuntime(
+        backend=backend,
+        state_root=state_root,
+        isolation_mode=isolation_mode,
+        stall_timeout_seconds=stall_timeout_seconds,
+    )
     return runtime.execute(
         task=loaded.plan_record["task"],
         plan=loaded.plan,
@@ -137,13 +150,20 @@ def replan_run(
     run_id: str,
     task_override: Optional[str] = None,
     reason: str = "manual replan",
+    isolation_mode: str = "auto",
+    stall_timeout_seconds: float = 300.0,
 ) -> RunResult:
     loaded = load_run(state_root, run_id)
     task = task_override or loaded.plan_record["task"]
     force_team = loaded.plan.mode == "team"
     classification = classify_task(task, repo_slug=loaded.plan.repo_slug, force_team=force_team)
     plan = build_plan(classification)
-    runtime = SupervisorRuntime(backend=backend, state_root=state_root)
+    runtime = SupervisorRuntime(
+        backend=backend,
+        state_root=state_root,
+        isolation_mode=isolation_mode,
+        stall_timeout_seconds=stall_timeout_seconds,
+    )
     return runtime.execute(
         task=task,
         plan=plan,

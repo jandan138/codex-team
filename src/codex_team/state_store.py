@@ -24,6 +24,7 @@ class RunPaths:
     summary_path: Path
     events_path: Path
     workers_dir: Path
+    worktrees_dir: Path
 
 
 def create_run_paths(state_root: Path, repo_slug: str, workflow: str) -> RunPaths:
@@ -31,7 +32,9 @@ def create_run_paths(state_root: Path, repo_slug: str, workflow: str) -> RunPath
     run_id = f"run_{timestamp}_{repo_slug}_{workflow}_{uuid4().hex[:8]}"
     root = state_root / repo_slug / run_id
     workers_dir = root / "workers"
+    worktrees_dir = root / "worktrees"
     workers_dir.mkdir(parents=True, exist_ok=False)
+    worktrees_dir.mkdir(parents=True, exist_ok=False)
     return RunPaths(
         run_id=run_id,
         root=root,
@@ -39,6 +42,7 @@ def create_run_paths(state_root: Path, repo_slug: str, workflow: str) -> RunPath
         summary_path=root / "summary.json",
         events_path=root / "events.jsonl",
         workers_dir=workers_dir,
+        worktrees_dir=worktrees_dir,
     )
 
 

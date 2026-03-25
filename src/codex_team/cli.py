@@ -54,6 +54,18 @@ def add_backend_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         help="Extra argument forwarded to `codex exec` when backend=codex",
     )
+    parser.add_argument(
+        "--isolation",
+        choices=("auto", "none", "worktree"),
+        default="auto",
+        help="Workspace isolation strategy for worker execution",
+    )
+    parser.add_argument(
+        "--stall-timeout",
+        type=float,
+        default=300.0,
+        help="Seconds without completion before a worker is marked stalled; 0 disables stall timeout",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -169,6 +181,15 @@ def build_backend(args):
     return DryRunWorkerBackend()
 
 
+def build_runtime(args) -> SupervisorRuntime:
+    return SupervisorRuntime(
+        backend=build_backend(args),
+        state_root=Path(args.state_dir),
+        isolation_mode=getattr(args, "isolation", "auto"),
+        stall_timeout_seconds=getattr(args, "stall_timeout", 300.0),
+    )
+
+
 def print_run_result(result) -> None:
     print("")
     print(f"Run ID: {result.run_id}")
@@ -178,6 +199,8 @@ def print_run_result(result) -> None:
     if result.parent_run_id:
         print(f"Parent run: {result.parent_run_id}")
     print(f"Plan version: {result.plan_version}")
+    print(f"Isolation: {result.isolation_mode}")
+    print(f"Stall timeout: {result.stall_timeout_seconds}")
     if result.replan_required:
         print("Replan required: yes")
 
@@ -265,7 +288,13 @@ def main() -> int:
                 print(f"Run `{args.run_id}` is already complete; nothing to resume.")
                 return 0
             print(render_resume_preview(loaded, start_stage_index))
-            result = resume_run(state_root=state_root, backend=build_backend(args), run_id=args.run_id)
+            result = resume_run(
+                state_root=state_root,
+                backend=build_backend(args),
+                run_id=args.run_id,
+                isolation_mode=args.isolation,
+                stall_timeout_seconds=args.stall_timeout,
+            )
             if result is None:
                 print(f"Run `{args.run_id}` is already complete; nothing to resume.")
                 return 0
@@ -285,6 +314,8 @@ def main() -> int:
                 run_id=args.run_id,
                 task_override=args.task,
                 reason=args.reason,
+                isolation_mode=args.isolation,
+                stall_timeout_seconds=args.stall_timeout,
             )
             print_run_result(result)
             return 0
@@ -308,7 +339,7 @@ def main() -> int:
         if args.plan_only:
             return 0
 
-        runtime = SupervisorRuntime(backend=build_backend(args), state_root=Path(args.state_dir))
+        runtime = build_runtime(args)
         result = runtime.execute(task=args.task, plan=plan, profile=profile)
         print_run_result(result)
         return 0
