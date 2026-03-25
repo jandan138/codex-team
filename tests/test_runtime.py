@@ -9,6 +9,7 @@ from codex_team.classifier import Classification
 from codex_team.contracts import Plan, Stage, WorkerSpec
 from codex_team.planner import build_plan
 from codex_team.profiles import resolve_profile
+from codex_team.run_ops import replan_run, resume_run
 from codex_team.runtime import SupervisorRuntime
 from codex_team.worker import ScriptedOutcome, ScriptedWorkerBackend
 
@@ -176,6 +177,85 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(result.replan_required)
             self.assertEqual(result.stage_results[0].worker_results[0].status, "failed")
             self.assertIn("backend exploded", result.stage_results[0].worker_results[0].summary)
+
+    def test_resume_run_restarts_from_first_failed_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            profile = resolve_profile(repo_root)
+            plan = Plan(
+                mode="team",
+                reason="test",
+                workflow="bugfix",
+                repo_slug=profile.repo_slug,
+                stages=(
+                    Stage("diagnose", "serial", (WorkerSpec("worker-a", "diagnose"),), "diagnose"),
+                    Stage("fix", "serial", (WorkerSpec("worker-b", "fix"),), "fix"),
+                    Stage("closeout", "serial", (WorkerSpec("worker-c", "close"),), "close"),
+                ),
+                wait_strategy="patient barrier wait",
+                replanning_rule="lead only",
+            )
+            state_root = Path(temp_dir) / "state"
+            failing = ScriptedWorkerBackend(
+                {
+                    ("diagnose", "worker-a"): ScriptedOutcome(summary="diagnose ok"),
+                    ("fix", "worker-b"): ScriptedOutcome(status="failed", summary="fix failed"),
+                }
+            )
+            first_run = SupervisorRuntime(backend=failing, state_root=state_root).execute(
+                task="agent team fix regression",
+                plan=plan,
+                profile=profile,
+            )
+            resumed = resume_run(
+                state_root=state_root,
+                backend=ScriptedWorkerBackend(
+                    {
+                        ("fix", "worker-b"): ScriptedOutcome(summary="fix retried"),
+                        ("closeout", "worker-c"): ScriptedOutcome(summary="close ok"),
+                    }
+                ),
+                run_id=first_run.run_id,
+            )
+            self.assertIsNotNone(resumed)
+            self.assertEqual(resumed.parent_run_id, first_run.run_id)
+            self.assertEqual(resumed.start_stage_index, 1)
+            self.assertEqual([stage.stage_id for stage in resumed.stage_results], ["fix", "closeout"])
+            self.assertEqual(resumed.status, "completed")
+
+    def test_replan_run_increments_plan_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            profile = resolve_profile(repo_root)
+            state_root = Path(temp_dir) / "state"
+            first_run = SupervisorRuntime(
+                backend=ScriptedWorkerBackend({}),
+                state_root=state_root,
+            ).execute(
+                task="agent team 先调研再修复",
+                plan=build_plan(
+                    Classification(
+                        mode="team",
+                        reason="explicit `agent team` request",
+                        workflow="feature",
+                        repo_slug=profile.repo_slug,
+                        explicit_team=True,
+                    )
+                ),
+                profile=profile,
+            )
+            replanned = replan_run(
+                state_root=state_root,
+                backend=ScriptedWorkerBackend({}),
+                run_id=first_run.run_id,
+                task_override="agent team 改成bugfix workflow并重新执行",
+                reason="workflow mismatch",
+            )
+            self.assertEqual(replanned.parent_run_id, first_run.run_id)
+            self.assertEqual(replanned.plan_version, 2)
+            self.assertEqual(replanned.trigger, "replan")
 
 
 if __name__ == "__main__":

@@ -44,6 +44,11 @@ class RunResult:
     mode: str
     backend: str
     run_dir: str
+    parent_run_id: str
+    plan_version: int
+    start_stage_index: int
+    trigger: str
+    trigger_reason: str
     stage_results: tuple[StageResult, ...]
     replan_required: bool
 
@@ -58,7 +63,17 @@ class SupervisorRuntime:
         self._backend = backend
         self._state_root = state_root or default_state_root()
 
-    def execute(self, task: str, plan: Plan, profile: ProfileResolution) -> RunResult:
+    def execute(
+        self,
+        task: str,
+        plan: Plan,
+        profile: ProfileResolution,
+        start_stage_index: int = 0,
+        parent_run_id: str = "",
+        plan_version: int = 1,
+        trigger: str = "new",
+        trigger_reason: str = "",
+    ) -> RunResult:
         run_paths = create_run_paths(self._state_root, plan.repo_slug, plan.workflow)
         write_json(
             run_paths.plan_path,
@@ -68,6 +83,11 @@ class SupervisorRuntime:
                 "profile_name": profile.profile_name,
                 "profile_path": str(profile.profile_path),
                 "backend": self._backend.name,
+                "parent_run_id": parent_run_id,
+                "plan_version": plan_version,
+                "start_stage_index": start_stage_index,
+                "trigger": trigger,
+                "trigger_reason": trigger_reason,
                 "plan": plan_to_dict(plan),
             },
         )
@@ -79,6 +99,11 @@ class SupervisorRuntime:
                 "workflow": plan.workflow,
                 "mode": plan.mode,
                 "backend": self._backend.name,
+                "parent_run_id": parent_run_id,
+                "plan_version": plan_version,
+                "start_stage_index": start_stage_index,
+                "trigger": trigger,
+                "trigger_reason": trigger_reason,
             },
         )
 
@@ -86,7 +111,9 @@ class SupervisorRuntime:
         run_status = "completed"
         replan_required = False
 
-        for stage in plan.stages:
+        for stage_index, stage in enumerate(plan.stages):
+            if stage_index < start_stage_index:
+                continue
             stage_result = self._execute_stage(run_paths, task, plan, profile, stage)
             stage_results.append(stage_result)
             if stage_result.status != "completed":
@@ -110,6 +137,11 @@ class SupervisorRuntime:
             mode=plan.mode,
             backend=self._backend.name,
             run_dir=str(run_paths.root),
+            parent_run_id=parent_run_id,
+            plan_version=plan_version,
+            start_stage_index=start_stage_index,
+            trigger=trigger,
+            trigger_reason=trigger_reason,
             stage_results=tuple(stage_results),
             replan_required=replan_required,
         )

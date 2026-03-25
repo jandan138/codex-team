@@ -37,3 +37,37 @@ class Plan:
 def plan_to_dict(plan: Plan) -> Dict[str, object]:
     return asdict(plan)
 
+
+def plan_from_dict(payload: Dict[str, object]) -> Plan:
+    stages = tuple(stage_from_dict(item) for item in payload["stages"])
+    return Plan(
+        mode=payload["mode"],
+        reason=payload["reason"],
+        workflow=payload["workflow"],
+        repo_slug=payload["repo_slug"],
+        stages=stages,
+        wait_strategy=payload["wait_strategy"],
+        replanning_rule=payload["replanning_rule"],
+    )
+
+
+def stage_from_dict(payload: Dict[str, object]) -> Stage:
+    workers = tuple(worker_from_dict(item) for item in payload["workers"])
+    return Stage(
+        stage_id=payload["stage_id"],
+        execution=payload["execution"],
+        workers=workers,
+        objective=payload["objective"],
+        barrier=payload.get("barrier", "all"),
+    )
+
+
+def worker_from_dict(payload: Dict[str, object]) -> WorkerSpec:
+    return WorkerSpec(
+        role=payload["role"],
+        goal=payload["goal"],
+        write_scope=tuple(payload.get("write_scope", ())),
+        no_write_scope=tuple(payload.get("no_write_scope", ())),
+        deliverables=tuple(payload.get("deliverables", ())),
+        validation_commands=tuple(payload.get("validation_commands", ())),
+    )

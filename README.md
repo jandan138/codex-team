@@ -63,6 +63,18 @@ To run the phase-2 test suite:
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
+## Phase-3 lifecycle commands
+
+Phase 3 adds persisted run lifecycle commands:
+
+```bash
+codex-team status <run_id>
+codex-team resume <run_id>
+codex-team replan <run_id> "new task"
+```
+
+These commands operate on run artifacts stored under the configured state directory.
+
 ## Documents
 
 - `docs/process-spec.md`: system behavior and execution contract

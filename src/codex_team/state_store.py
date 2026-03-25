@@ -46,6 +46,10 @@ def write_json(path: Path, payload: Dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def read_json(path: Path) -> Dict[str, object]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def append_event(path: Path, event_type: str, payload: Optional[Dict[str, object]] = None) -> None:
     record = {
         "ts": _utcnow(),
@@ -59,3 +63,28 @@ def append_event(path: Path, event_type: str, payload: Optional[Dict[str, object
 def write_worker_record(path: Path, payload: Dict[str, object]) -> None:
     write_json(path, payload)
 
+
+def find_run_dir(state_root: Path, run_id: str) -> Optional[Path]:
+    for repo_dir in sorted(state_root.glob("*")):
+        candidate = repo_dir / run_id
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def find_latest_run_dir(state_root: Path, repo_slug: str) -> Optional[Path]:
+    repo_dir = state_root / repo_slug
+    if not repo_dir.exists():
+        return None
+    candidates = [path for path in repo_dir.iterdir() if path.is_dir()]
+    if not candidates:
+        return None
+    return sorted(candidates, key=lambda path: path.name)[-1]
+
+
+def load_run_summary(run_dir: Path) -> Dict[str, object]:
+    return read_json(run_dir / "summary.json")
+
+
+def load_run_plan_record(run_dir: Path) -> Dict[str, object]:
+    return read_json(run_dir / "plan.json")

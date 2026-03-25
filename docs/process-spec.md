@@ -98,3 +98,13 @@ The phase-2 supervisor runtime now enforces:
 4. failed stages stop later stages
 5. failures mark the run as `failed` and set `replan_required`
 6. run artifacts are written under the configured runtime state directory
+
+## Phase-3 lifecycle behavior
+
+Phase 3 adds persisted run lifecycle operations:
+
+1. `status` reads an existing run and renders its current summary
+2. `resume` restarts execution from the first non-completed stage of a prior run
+3. `replan` creates a new plan version derived from a prior run and records the parent run id
+4. resumed and replanned runs must preserve parent linkage in run metadata
+5. explicit replanning reasons must be recorded
