@@ -8,6 +8,7 @@ from typing import Dict, Iterable, List, Optional
 
 from .contracts import Plan, Stage, WorkerSpec, plan_to_dict
 from .profiles import ProfileResolution
+from .merge_ops import collect_worker_merge_artifacts
 from .state_store import (
     append_event,
     create_run_paths,
@@ -389,6 +390,14 @@ class SupervisorRuntime:
                 workspace_note=workspace.note,
                 error=str(exc),
             )
+        merge_record = collect_worker_merge_artifacts(
+            repo_root=profile.repo_root,
+            workspace_root=workspace.root,
+            workspace_mode=workspace.mode,
+            stage_id=stage.stage_id,
+            role=worker.role,
+            worker_dir=worker_dir,
+        )
         write_worker_record(worker_dir / "result.json", result.to_dict())
         append_event(
             run_paths.events_path,
@@ -397,6 +406,17 @@ class SupervisorRuntime:
                 "stage_id": stage.stage_id,
                 "role": worker.role,
                 "status": result.status,
+            },
+        )
+        append_event(
+            run_paths.events_path,
+            "worker_merge_artifacts_collected",
+            {
+                "stage_id": stage.stage_id,
+                "role": worker.role,
+                "patch_exists": merge_record.patch_exists,
+                "changed_files": list(merge_record.changed_files),
+                "workspace_mode": merge_record.workspace_mode,
             },
         )
         return result

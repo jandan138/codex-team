@@ -7,6 +7,8 @@ import sys
 import time
 
 from .classifier import classify_task
+from .contracts import Plan, Stage, WorkerSpec
+from .merge_ops import apply_safe_merge, render_merge_plan, resolve_merge_plan
 from .planner import build_plan, render_preview
 from .profiles import resolve_profile
 from .run_ops import (
@@ -147,6 +149,22 @@ def build_parser() -> argparse.ArgumentParser:
     logs_parser.add_argument("--worker", default="", help="Worker role when selecting a worker log")
     logs_parser.add_argument("--tail", type=int, default=0, help="Tail the last N events when kind=events")
 
+    merge_parser = subparsers.add_parser("merge", help="Inspect or apply worktree merge artifacts")
+    merge_parser.add_argument("run_id", nargs="?", help="Run ID to inspect or merge")
+    merge_parser.add_argument("--latest", action="store_true", help="Use the latest run for a repo")
+    merge_parser.add_argument("--repo", default=os.getcwd(), help="Repository root used with --latest")
+    merge_parser.add_argument(
+        "--state-dir",
+        default=str(default_state_root()),
+        help="Directory for codex-team runtime state",
+    )
+    merge_parser.add_argument(
+        "--strategy",
+        choices=("plan", "apply-safe"),
+        default="plan",
+        help="Merge strategy",
+    )
+
     resume_parser = subparsers.add_parser("resume", help="Resume a failed or partial run")
     resume_parser.add_argument("run_id", help="Run ID to resume")
     add_backend_args(resume_parser)
@@ -157,11 +175,47 @@ def build_parser() -> argparse.ArgumentParser:
     replan_parser.add_argument("--reason", default="manual replan", help="Reason for replanning")
     add_backend_args(replan_parser)
 
+    smoke_parser = subparsers.add_parser("smoke-worktree", help="Run a clean-repo real multi-worker worktree smoke")
+    smoke_parser.add_argument("--repo", default=os.getcwd(), help="Target repository root")
+    smoke_parser.add_argument(
+        "--state-dir",
+        default=str(default_state_root()),
+        help="Directory for codex-team runtime state",
+    )
+    smoke_parser.add_argument(
+        "--backend",
+        choices=("dry-run", "codex"),
+        default="codex",
+        help="Worker execution backend for the smoke run",
+    )
+    smoke_parser.add_argument(
+        "--codex-bin",
+        default="codex",
+        help="Codex binary to use when backend=codex",
+    )
+    smoke_parser.add_argument(
+        "--codex-model",
+        default="",
+        help="Optional model override for backend=codex",
+    )
+    smoke_parser.add_argument(
+        "--codex-extra-arg",
+        action="append",
+        default=[],
+        help="Extra argument forwarded to `codex exec` when backend=codex",
+    )
+    smoke_parser.add_argument("--stall-timeout", type=float, default=180.0, help="Worker stall timeout for the smoke run")
+    smoke_parser.add_argument(
+        "--task",
+        default="agent team 调研当前仓库是否存在 tests 目录，只用两句话总结",
+        help="Task used for the smoke run",
+    )
+
     return parser
 
 
 def normalize_argv(argv: list[str]) -> list[str]:
-    commands = {"run", "status", "watch", "logs", "resume", "replan"}
+    commands = {"run", "status", "watch", "logs", "merge", "resume", "replan", "smoke-worktree"}
     if not argv:
         return ["run"]
     if argv[0] in {"-h", "--help"}:
@@ -280,6 +334,26 @@ def main() -> int:
                 )
             return 0
 
+        if args.command == "merge":
+            state_root = Path(args.state_dir)
+            loaded, merge_plan = resolve_merge_plan(
+                state_root=state_root,
+                run_id=args.run_id,
+                repo_root=Path(args.repo),
+                latest=args.latest,
+            )
+            if args.strategy == "plan":
+                print(render_merge_plan(merge_plan))
+                return 0
+            result = apply_safe_merge(loaded)
+            print(f"Run ID: {result['run_id']}")
+            print(f"Strategy: {result['strategy']}")
+            print(f"Repo root: {result['repo_root']}")
+            print(f"Applied patches: {len(result['applied'])}")
+            for item in result["applied"]:
+                print(f"- {item['stage_id']}:{item['role']}")
+            return 0
+
         if args.command == "resume":
             state_root = Path(args.state_dir)
             loaded = load_run(state_root, args.run_id)
@@ -320,6 +394,70 @@ def main() -> int:
             print_run_result(result)
             return 0
 
+        if args.command == "smoke-worktree":
+            repo_root = Path(args.repo).resolve()
+            profile = resolve_profile(repo_root)
+            if not _repo_is_clean(repo_root):
+                raise ValueError("worktree smoke requires a clean repository")
+            task = args.task
+            plan = Plan(
+                mode="team",
+                reason="clean-repo worktree smoke",
+                workflow="research",
+                repo_slug=profile.repo_slug,
+                stages=(
+                    Stage(
+                        "parallel-check",
+                        "parallel",
+                        (
+                            WorkerSpec("researcher", "Check whether the repository has a tests directory and summarize."),
+                            WorkerSpec("code-reviewer", "Independently verify whether the repository has a tests directory."),
+                        ),
+                        "Run two read-only workers in parallel under isolated worktrees.",
+                    ),
+                    Stage(
+                        "synthesis",
+                        "serial",
+                        (WorkerSpec("lead-planner", "Summarize the smoke run outcome in two sentences."),),
+                        "Synthesize the parallel worker findings.",
+                    ),
+                ),
+                wait_strategy="Patient barrier wait for smoke validation.",
+                replanning_rule="Smoke runs do not replan automatically.",
+            )
+            print(render_preview(plan))
+            runtime = SupervisorRuntime(
+                backend=build_backend(args),
+                state_root=Path(args.state_dir),
+                isolation_mode="worktree",
+                stall_timeout_seconds=args.stall_timeout,
+            )
+            result = runtime.execute(task=task, plan=plan, profile=profile)
+            print_run_result(result)
+            loaded, merge_plan = resolve_merge_plan(
+                state_root=Path(args.state_dir),
+                run_id=result.run_id,
+                repo_root=repo_root,
+                latest=False,
+            )
+            smoke_report = {
+                "run_id": result.run_id,
+                "status": result.status,
+                "all_workers_used_worktree": all(
+                    worker["workspace_mode"] == "worktree"
+                    for stage in loaded.summary.get("stage_results", [])
+                    for worker in stage.get("worker_results", [])
+                ),
+                "merge_plan_safe": merge_plan["safe_to_apply"],
+            }
+            (loaded.run_dir / "smoke_worktree.json").write_text(
+                __import__("json").dumps(smoke_report, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            if not smoke_report["all_workers_used_worktree"]:
+                raise ValueError("smoke run completed but not all workers used worktree isolation")
+            return 0
+
         profile = resolve_profile(args.repo)
         if args.profile_info:
             print(f"repo_root: {profile.repo_root}")
@@ -346,6 +484,18 @@ def main() -> int:
     except (FileNotFoundError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+
+
+def _repo_is_clean(repo_root: Path) -> bool:
+    import subprocess
+
+    completed = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return completed.returncode == 0 and not completed.stdout.strip()
 
 
 if __name__ == "__main__":

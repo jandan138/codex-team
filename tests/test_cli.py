@@ -318,6 +318,94 @@ class CliTests(unittest.TestCase):
             self.assertEqual(message.returncode, 0)
             self.assertIn("worker message", message.stdout)
 
+    def test_merge_plan_command_prints_merge_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            (repo_root / "a.txt").write_text("base-a\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+            state_root = Path(temp_dir) / "state"
+            profile = resolve_profile(repo_root)
+            result = SupervisorRuntime(
+                backend=ScriptedWorkerBackend({}),
+                state_root=state_root,
+                isolation_mode="worktree",
+            ).execute(
+                task="agent team do nothing",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(Stage("implement", "serial", (WorkerSpec("worker-a", "do"),), "do"),),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = "/home/zhuzihou/dev/codex-team/src"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "merge",
+                    "--state-dir",
+                    str(state_root),
+                    result.run_id,
+                    "--strategy",
+                    "plan",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 0)
+            self.assertIn("Run ID:", completed.stdout)
+
+    def test_smoke_worktree_runs_on_clean_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "clean-repo"
+            repo_root.mkdir()
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            (repo_root / "README.md").write_text("hello\n", encoding="utf-8")
+            (repo_root / "tests").mkdir()
+            (repo_root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+            state_root = Path(temp_dir) / "state"
+            env = dict(os.environ)
+            env["PYTHONPATH"] = "/home/zhuzihou/dev/codex-team/src"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "smoke-worktree",
+                    "--backend",
+                    "dry-run",
+                    "--repo",
+                    str(repo_root),
+                    "--state-dir",
+                    str(state_root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 0)
+            self.assertIn("Isolation: worktree", completed.stdout)
+            self.assertTrue(any(path.name == "smoke_worktree.json" for path in state_root.rglob("smoke_worktree.json")))
+
     def test_resume_command_uses_failed_run(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             repo_root = Path(temp_dir) / "AutoFigure-Edit"

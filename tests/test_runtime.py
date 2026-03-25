@@ -7,10 +7,11 @@ import time
 import unittest
 
 from codex_team.classifier import Classification
+from codex_team.merge_ops import apply_safe_merge, build_merge_plan
 from codex_team.contracts import Plan, Stage, WorkerSpec
 from codex_team.planner import build_plan
 from codex_team.profiles import resolve_profile
-from codex_team.run_ops import replan_run, resume_run
+from codex_team.run_ops import load_run, replan_run, resume_run
 from codex_team.runtime import SupervisorRuntime
 from codex_team.worker import ScriptedOutcome, ScriptedWorkerBackend, WorkerResult
 
@@ -35,6 +36,34 @@ class InspectingBackend:
             role=request.worker.role,
             status="completed",
             summary="inspected",
+            started_at="t0",
+            ended_at="t1",
+            command=(),
+            stdout_path="",
+            stderr_path="",
+            output_message_path="",
+            workspace_root=str(request.workspace_root),
+            workspace_mode=request.workspace_mode,
+            workspace_note=request.workspace_note,
+        )
+
+
+class ModifyingBackend:
+    name = "modify"
+
+    def __init__(self, updates):
+        self._updates = updates
+
+    def run(self, request, stall_timeout_seconds=0.0):
+        relative_path, content = self._updates[(request.stage.stage_id, request.worker.role)]
+        target = request.workspace_root / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return WorkerResult(
+            stage_id=request.stage.stage_id,
+            role=request.worker.role,
+            status="completed",
+            summary=f"updated {relative_path}",
             started_at="t0",
             ended_at="t1",
             workspace_root=str(request.workspace_root),
@@ -379,6 +408,105 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(result.replan_required)
             self.assertEqual(result.stage_results[0].status, "stalled")
             self.assertEqual(result.stage_results[0].worker_results[0].status, "stalled")
+
+    def test_merge_artifacts_are_collected_for_worktree_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            (repo_root / "a.txt").write_text("base-a\n", encoding="utf-8")
+            (repo_root / "b.txt").write_text("base-b\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "a.txt", "b.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+
+            profile = resolve_profile(repo_root)
+            state_root = Path(temp_dir) / "state"
+            result = SupervisorRuntime(
+                backend=ModifyingBackend(
+                    {
+                        ("parallel-edit", "worker-a"): ("a.txt", "changed-a\n"),
+                        ("parallel-edit", "worker-b"): ("b.txt", "changed-b\n"),
+                    }
+                ),
+                state_root=state_root,
+                isolation_mode="worktree",
+            ).execute(
+                task="agent team edit both files",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(
+                        Stage(
+                            "parallel-edit",
+                            "parallel",
+                            (WorkerSpec("worker-a", "edit a"), WorkerSpec("worker-b", "edit b")),
+                            "edit files",
+                        ),
+                    ),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            loaded = load_run(state_root, result.run_id)
+            merge_plan = build_merge_plan(loaded)
+            self.assertTrue(merge_plan["safe_to_apply"])
+            self.assertEqual(len(merge_plan["patch_records"]), 2)
+            self.assertTrue((loaded.run_dir / "workers" / "parallel-edit__worker-a" / "patch.diff").exists())
+            self.assertTrue((loaded.run_dir / "workers" / "parallel-edit__worker-b" / "patch.diff").exists())
+
+    def test_apply_safe_merge_applies_non_overlapping_patches(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            (repo_root / "a.txt").write_text("base-a\n", encoding="utf-8")
+            (repo_root / "b.txt").write_text("base-b\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "a.txt", "b.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+
+            profile = resolve_profile(repo_root)
+            state_root = Path(temp_dir) / "state"
+            result = SupervisorRuntime(
+                backend=ModifyingBackend(
+                    {
+                        ("parallel-edit", "worker-a"): ("a.txt", "changed-a\n"),
+                        ("parallel-edit", "worker-b"): ("b.txt", "changed-b\n"),
+                    }
+                ),
+                state_root=state_root,
+                isolation_mode="worktree",
+            ).execute(
+                task="agent team edit both files",
+                plan=Plan(
+                    mode="team",
+                    reason="test",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    stages=(
+                        Stage(
+                            "parallel-edit",
+                            "parallel",
+                            (WorkerSpec("worker-a", "edit a"), WorkerSpec("worker-b", "edit b")),
+                            "edit files",
+                        ),
+                    ),
+                    wait_strategy="patient barrier wait",
+                    replanning_rule="lead only",
+                ),
+                profile=profile,
+            )
+            loaded = load_run(state_root, result.run_id)
+            merge_result = apply_safe_merge(loaded)
+            self.assertEqual(len(merge_result["applied"]), 2)
+            self.assertEqual((repo_root / "a.txt").read_text(encoding="utf-8"), "changed-a\n")
+            self.assertEqual((repo_root / "b.txt").read_text(encoding="utf-8"), "changed-b\n")
 
 
 if __name__ == "__main__":

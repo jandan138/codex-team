@@ -147,3 +147,21 @@ Phase 5 adds timeout-based stall detection:
 3. a `stalled` worker makes the stage `stalled`
 4. a `stalled` stage makes the run resumable and replannable
 5. the stall outcome must be visible in summary, events, and worker result artifacts
+
+## Phase-6 clean-repo worktree smoke behavior
+
+Phase 6 adds a real smoke path for isolated workers:
+
+1. `smoke-worktree` must refuse to run on a dirty repository
+2. the smoke plan must use more than one worker before synthesis
+3. all smoke workers must report `workspace_mode=worktree`
+4. the smoke run must write a `smoke_worktree.json` report into the run directory
+
+## Phase-6 merge recovery behavior
+
+Phase 6 adds worktree result collection and safe merge recovery:
+
+1. each worktree worker exports a patch and merge metadata when changes exist
+2. merge metadata must record changed files and whether the patch is safe to apply
+3. `merge --strategy plan` renders a summary of patch owners and file overlaps
+4. `merge --strategy apply-safe` only applies patches when file sets do not overlap and the source repository is clean

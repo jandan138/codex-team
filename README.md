@@ -133,6 +133,40 @@ Rules:
 - if the source repo is dirty, worktree mode falls back to the source repo and records a note in events and worker metadata
 - if a worker exceeds `--stall-timeout`, it is marked `stalled`, the run becomes resumable/replannable, and later stages do not execute
 
+## Worktree smoke and merge recovery
+
+Use the clean-repo smoke command to verify that multiple real workers can run in separate
+worktrees:
+
+```bash
+codex-team smoke-worktree \
+  --backend codex \
+  --repo /path/to/clean/repo \
+  --state-dir /tmp/codex-team-smoke
+```
+
+The smoke run passes only if:
+
+- the run completes
+- every worker result reports `workspace_mode=worktree`
+- a smoke report is written to `smoke_worktree.json`
+
+For write-capable worktree workers, `codex-team` exports per-worker merge artifacts:
+
+- `workers/<stage>__<role>/patch.diff`
+- `workers/<stage>__<role>/changed_files.txt`
+- `workers/<stage>__<role>/merge.json`
+
+Inspect or apply them with:
+
+```bash
+codex-team merge <run_id> --strategy plan
+codex-team merge <run_id> --strategy apply-safe
+```
+
+`apply-safe` only applies patches when the source repository is clean and worker file sets do
+not overlap.
+
 ## Documents
 
 - `docs/process-spec.md`: system behavior and execution contract
