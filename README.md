@@ -1,9 +1,24 @@
 # codex-team
 
-`codex-team` is a supervisor layer built on top of native `codex`.
+`codex-team` is a planner-first supervisor for native `codex`.
 
-It exists to provide a stricter, Claude-Code-like team workflow without modifying the
-target repository and without replacing the native `codex` command.
+It gives teams a stricter, more traceable multi-worker runtime without
+replacing the native `codex` command and without requiring invasive repository
+changes.
+
+Use it when you want:
+
+- team-mode execution with an explicit plan before workers start
+- persistent run state with `status`, `watch`, `logs`, `resume`, and `replan`
+- worktree isolation and merge artifacts for write tasks
+- runtime validation gates before a run is treated as complete
+- proof-backed confidence for merge, failure, recovery, and queue flows
+
+Start here:
+
+- new to the project: `docs/getting-started.md`
+- latest proof evidence: `docs/proof-results.md`
+- latest release notes: `docs/releases/v0.1.0.md`
 
 ## At A Glance
 
@@ -21,8 +36,6 @@ Current readiness:
 - internal-alpha gate: satisfied
 - beta-proof gate: satisfied
 - latest proof evidence: see `docs/proof-results.md`
-
-If you are new to the project, start with `docs/getting-started.md`.
 
 ## What It Does
 
@@ -231,6 +244,7 @@ Behavior:
 
 - `docs/getting-started.md`: beginner-friendly installation and usage guide
 - `docs/changelog.md`: PR-style summary of the major implementation milestones
+- `docs/releases/v0.1.0.md`: release notes for the current proof-backed baseline
 - `docs/process-spec.md`: system behavior and execution contract
 - `docs/plan-schema.md`: first-pass plan structure
 - `docs/runtime-platform-plan.md`: fully landed roadmap for merge recovery,
