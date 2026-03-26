@@ -9,7 +9,9 @@ import threading
 import time
 import unittest
 
+from codex_team.classifier import Classification
 from codex_team.contracts import Plan, Stage, WorkerSpec
+from codex_team.planner import build_plan
 from codex_team.profiles import resolve_profile
 from codex_team.runtime import SupervisorRuntime
 from codex_team.worker import ScriptedOutcome, ScriptedWorkerBackend, WorkerResult
@@ -400,6 +402,103 @@ class CliTests(unittest.TestCase):
             )
             self.assertEqual(heartbeat.returncode, 0)
             self.assertIn("kind", heartbeat.stdout)
+
+    def test_logs_command_reads_worker_context_and_stage_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            (repo_root / "src").mkdir(parents=True)
+            (repo_root / "tests").mkdir()
+            (repo_root / "docs").mkdir()
+            (repo_root / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            (repo_root / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+            (repo_root / "docs" / "guide.md").write_text("# guide\n", encoding="utf-8")
+            state_root = Path(temp_dir) / "state"
+            profile = resolve_profile(repo_root)
+            plan = build_plan(
+                Classification(
+                    mode="team",
+                    reason="explicit `agent team` request",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    explicit_team=True,
+                ),
+                repo_root=repo_root,
+                task="agent team 实现 app 功能并确认测试",
+            )
+            result = SupervisorRuntime(
+                backend=ScriptedWorkerBackend({}),
+                state_root=state_root,
+            ).execute(
+                task="agent team 实现 app 功能并确认测试",
+                plan=plan,
+                profile=profile,
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = "/home/zhuzihou/dev/codex-team/src"
+            context = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "logs",
+                    "--state-dir",
+                    str(state_root),
+                    result.run_id,
+                    "--kind",
+                    "context",
+                    "--stage",
+                    "implement",
+                    "--worker",
+                    "implementation-engineer",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            handoff = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "logs",
+                    "--state-dir",
+                    str(state_root),
+                    result.run_id,
+                    "--kind",
+                    "handoff",
+                    "--stage",
+                    "design",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            validation = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "codex_team.cli",
+                    "logs",
+                    "--state-dir",
+                    str(state_root),
+                    result.run_id,
+                    "--kind",
+                    "validation-results",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(context.returncode, 0)
+            self.assertIn('"stage_id": "implement"', context.stdout)
+            self.assertIn('"prior_handoffs"', context.stdout)
+            self.assertEqual(handoff.returncode, 0)
+            self.assertIn('"stage_id": "design"', handoff.stdout)
+            self.assertEqual(validation.returncode, 0)
+            self.assertIn('"status": "passed"', validation.stdout)
 
     def test_merge_plan_command_prints_merge_summary(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

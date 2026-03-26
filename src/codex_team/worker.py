@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 import queue
@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Callable, Dict, Iterable, Optional, Protocol, Sequence, Tuple
 
-from .contracts import Plan, Stage, WorkerSpec
+from .contracts import ExecutionSpec, HandoffPacket, Plan, Stage, WorkPackage, WorkerSpec
 from .recovery import stall_grace_window_seconds
 
 
@@ -32,6 +32,11 @@ class WorkerRequest:
     stage: Stage
     worker: WorkerSpec
     worker_output_dir: Path
+    execution_spec: ExecutionSpec = field(default_factory=ExecutionSpec)
+    assigned_packages: Tuple[WorkPackage, ...] = ()
+    handoff_packets: Tuple[HandoffPacket, ...] = ()
+    validation_summary: Tuple[str, ...] = ()
+    context_path: Path = Path()
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,8 @@ class WorkerResult:
     liveness_age_seconds: float = -1.0
     heartbeat_path: str = ""
     heartbeat_history_path: str = ""
+    patch_exists: bool = False
+    changed_files: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -487,9 +494,23 @@ def build_worker_prompt(request: WorkerRequest) -> str:
         f"Stage objective: {request.stage.objective}",
         f"Worker goal: {request.worker.goal}",
         f"Execution graph: {plan_preview}",
+        f"One-shot candidate: {'yes' if request.execution_spec.one_shot_candidate else 'no'}",
+        f"One-shot reason: {request.execution_spec.one_shot_reason or 'n/a'}",
+        "",
+        "Execution spec success criteria:",
+        _format_scope(request.execution_spec.success_criteria, default="No explicit success criteria."),
+        "",
+        "Repository areas:",
+        _format_scope(request.execution_spec.repo_areas, default="No repository areas identified."),
+        "",
+        "Planner notes:",
+        _format_scope(request.execution_spec.planner_notes, default="No planner notes."),
         "",
         "Role contract:",
         role_contract.strip(),
+        "",
+        "Assigned work packages:",
+        _format_packages(request.assigned_packages),
         "",
         "Write scope:",
         _format_scope(request.worker.write_scope, default="No write scope assigned."),
@@ -502,6 +523,14 @@ def build_worker_prompt(request: WorkerRequest) -> str:
         "",
         "Validation commands:",
         _format_scope(request.worker.validation_commands, default="No explicit validation commands."),
+        "",
+        "Latest validation results:",
+        _format_scope(request.validation_summary, default="No validation has run yet."),
+        "",
+        "Prior handoff packets:",
+        _format_handoffs(request.handoff_packets),
+        "",
+        f"Structured context path: {request.context_path}",
         "",
         "Final response contract:",
         "1. files changed or explicit no-change note",
@@ -526,6 +555,37 @@ def _format_scope(items: Sequence[str], default: str) -> str:
     if not items:
         return default
     return "\n".join(f"- {item}" for item in items)
+
+
+def _format_packages(packages: Sequence[WorkPackage]) -> str:
+    if not packages:
+        return "No assigned work packages."
+    return "\n".join(
+        "- {package_id}: objective={objective}; read_set={read_set}; write_set={write_set}; depends_on={depends_on}".format(
+            package_id=package.package_id,
+            objective=package.objective,
+            read_set=list(package.read_set),
+            write_set=list(package.write_set),
+            depends_on=list(package.depends_on),
+        )
+        for package in packages
+    )
+
+
+def _format_handoffs(packets: Sequence[HandoffPacket]) -> str:
+    if not packets:
+        return "No upstream handoff packets."
+    return "\n".join(
+        "- {stage_id}: status={status}; summary={summary}; changed_files={changed_files}; commands_run={commands_run}; risks={risks}".format(
+            stage_id=packet.stage_id,
+            status=packet.status,
+            summary=packet.summary,
+            changed_files=list(packet.changed_files),
+            commands_run=list(packet.commands_run),
+            risks=list(packet.risks),
+        )
+        for packet in packets
+    )
 
 
 def _stream_reader(pipe, stream_name: str, event_queue) -> None:

@@ -203,3 +203,5 @@ Behavior:
 - `docs/plan-schema.md`: first-pass plan structure
 - `docs/runtime-platform-plan.md`: fully landed roadmap for merge recovery,
   cleanup, heartbeat recovery, and queue/daemon mode
+- `docs/one-shot-sdd-plan.md`: roadmap for dynamic planning, ownership
+  partitioning, structured handoff, and one-shot code-plus-test execution

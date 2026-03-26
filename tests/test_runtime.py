@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 
 from codex_team.classifier import Classification
 from codex_team.merge_ops import apply_safe_merge, build_merge_plan
-from codex_team.contracts import Plan, Stage, WorkerSpec
+from codex_team.contracts import Plan, Stage, WorkPackage, WorkerSpec
 from codex_team.planner import build_plan
 from codex_team.profiles import resolve_profile
 from codex_team.run_ops import load_run, replan_run, resume_run
@@ -258,6 +259,241 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue((run_dir / "summary.json").exists())
             self.assertTrue((run_dir / "events.jsonl").exists())
             self.assertTrue((run_dir / "workers").exists())
+
+    def test_build_plan_uses_repo_shape_to_change_closeout_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            rich_repo = Path(temp_dir) / "rich-repo"
+            rich_repo.mkdir()
+            (rich_repo / "src").mkdir()
+            (rich_repo / "tests").mkdir()
+            (rich_repo / "docs").mkdir()
+            (rich_repo / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            (rich_repo / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+            (rich_repo / "docs" / "guide.md").write_text("# guide\n", encoding="utf-8")
+
+            lean_repo = Path(temp_dir) / "lean-repo"
+            lean_repo.mkdir()
+            (lean_repo / "src").mkdir()
+            (lean_repo / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+
+            rich_plan = build_plan(
+                Classification(
+                    mode="team",
+                    reason="explicit `agent team` request",
+                    workflow="feature",
+                    repo_slug=resolve_profile(rich_repo).repo_slug,
+                    explicit_team=True,
+                ),
+                repo_root=rich_repo,
+                task="agent team 为当前仓库实现一个功能",
+            )
+            lean_plan = build_plan(
+                Classification(
+                    mode="team",
+                    reason="explicit `agent team` request",
+                    workflow="feature",
+                    repo_slug=resolve_profile(lean_repo).repo_slug,
+                    explicit_team=True,
+                ),
+                repo_root=lean_repo,
+                task="agent team 为当前仓库实现一个功能",
+            )
+
+            rich_closeout_roles = [worker.role for worker in rich_plan.stages[-1].workers]
+            lean_closeout_roles = [worker.role for worker in lean_plan.stages[-1].workers]
+
+            self.assertIn("test-engineer", rich_closeout_roles)
+            self.assertIn("doc-writer", rich_closeout_roles)
+            self.assertEqual(lean_closeout_roles, ["code-reviewer"])
+            self.assertTrue(rich_plan.execution_spec.one_shot_candidate)
+            self.assertTrue(any(package.write_set for package in rich_plan.work_packages))
+
+    def test_runtime_writes_spec_packages_handoffs_and_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            (repo_root / "src").mkdir(parents=True)
+            (repo_root / "tests").mkdir()
+            (repo_root / "docs").mkdir()
+            (repo_root / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            (repo_root / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+            (repo_root / "docs" / "guide.md").write_text("# guide\n", encoding="utf-8")
+            profile = resolve_profile(repo_root)
+            backend = InspectingBackend()
+            plan = build_plan(
+                Classification(
+                    mode="team",
+                    reason="explicit `agent team` request",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    explicit_team=True,
+                ),
+                repo_root=repo_root,
+                task="agent team 实现 app 功能并确认测试",
+            )
+            result = SupervisorRuntime(backend=backend, state_root=Path(temp_dir) / "state").execute(
+                task="agent team 实现 app 功能并确认测试",
+                plan=plan,
+                profile=profile,
+            )
+            run_dir = Path(result.run_dir)
+
+            self.assertTrue((run_dir / "execution_spec.json").exists())
+            self.assertTrue((run_dir / "repo_scan.json").exists())
+            self.assertTrue((run_dir / "work_packages.json").exists())
+            self.assertTrue((run_dir / "ownership_map.json").exists())
+            self.assertTrue((run_dir / "dependency_graph.json").exists())
+            self.assertTrue((run_dir / "validation_plan.json").exists())
+            self.assertTrue((run_dir / "validation_results.json").exists())
+            self.assertTrue((run_dir / "validation.log").exists())
+            self.assertTrue((run_dir / "handoff" / "design.json").exists())
+            self.assertTrue((run_dir / "handoff" / "implement.json").exists())
+
+            implement_request = next(request for request, _, _ in backend.requests if request.stage.stage_id == "implement")
+            self.assertTrue(implement_request.assigned_packages)
+            self.assertEqual([packet.stage_id for packet in implement_request.handoff_packets], ["design"])
+            context_payload = json.loads((run_dir / "workers" / "implement__implementation-engineer" / "context.json").read_text(encoding="utf-8"))
+            self.assertEqual(context_payload["worker"]["stage_id"], "implement")
+            self.assertEqual(context_payload["prior_handoffs"][0]["stage_id"], "design")
+            self.assertEqual(result.validation_status, "passed")
+            summary_payload = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary_payload["one_shot_candidate"])
+            self.assertEqual(summary_payload["one_shot_reason"], "bounded coding task with inspectable repository scope")
+            closeout_request = next(request for request, _, _ in backend.requests if request.stage.stage_id == "closeout")
+            self.assertTrue(closeout_request.validation_summary)
+            closeout_context = json.loads((run_dir / "workers" / "closeout__code-reviewer" / "context.json").read_text(encoding="utf-8"))
+            self.assertEqual(closeout_context["latest_validation"]["status"], "passed")
+
+    def test_validation_failure_blocks_closeout_and_marks_run_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            (repo_root / "src").mkdir(parents=True)
+            (repo_root / "tests").mkdir()
+            (repo_root / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            (repo_root / "tests" / "test_app.py").write_text(
+                "import unittest\n\n\nclass FailingTest(unittest.TestCase):\n    def test_fail(self):\n        self.assertEqual(1, 2)\n",
+                encoding="utf-8",
+            )
+            profile = resolve_profile(repo_root)
+            backend = InspectingBackend()
+            plan = build_plan(
+                Classification(
+                    mode="team",
+                    reason="explicit `agent team` request",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    explicit_team=True,
+                ),
+                repo_root=repo_root,
+                task="agent team 实现 app 功能并确认测试",
+            )
+            result = SupervisorRuntime(backend=backend, state_root=Path(temp_dir) / "state").execute(
+                task="agent team 实现 app 功能并确认测试",
+                plan=plan,
+                profile=profile,
+            )
+            run_dir = Path(result.run_dir)
+
+            self.assertEqual(result.status, "failed")
+            self.assertTrue(result.replan_required)
+            self.assertTrue(result.validation_required)
+            self.assertEqual(result.validation_status, "failed")
+            self.assertEqual([stage.stage_id for stage in result.stage_results], ["design", "implement"])
+            self.assertEqual(result.stage_results[-1].status, "failed")
+            self.assertFalse(any(request.stage.stage_id == "closeout" for request, _, _ in backend.requests))
+            validation_results = json.loads((run_dir / "validation_results.json").read_text(encoding="utf-8"))
+            self.assertEqual(validation_results["runs"][-1]["status"], "failed")
+
+    def test_worktree_validation_runs_before_no_patch_worktree_release(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            (repo_root / "src").mkdir(parents=True)
+            (repo_root / "tests").mkdir()
+            (repo_root / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            (repo_root / "tests" / "test_app.py").write_text(
+                "import unittest\n\n\nclass PassingTest(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo_root), "init"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "tester@local"], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo_root), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+
+            profile = resolve_profile(repo_root)
+            plan = build_plan(
+                Classification(
+                    mode="team",
+                    reason="explicit `agent team` request",
+                    workflow="feature",
+                    repo_slug=profile.repo_slug,
+                    explicit_team=True,
+                ),
+                repo_root=repo_root,
+                task="agent team 为当前仓库添加一个小功能说明，如果无需修改则保持不变",
+            )
+            result = SupervisorRuntime(
+                backend=InspectingBackend(),
+                state_root=Path(temp_dir) / "state",
+                isolation_mode="worktree",
+            ).execute(
+                task="agent team 为当前仓库添加一个小功能说明，如果无需修改则保持不变",
+                plan=plan,
+                profile=profile,
+            )
+
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.validation_status, "passed")
+            validation_results = json.loads((Path(result.run_dir) / "validation_results.json").read_text(encoding="utf-8"))
+            self.assertEqual(validation_results["runs"][-1]["status"], "passed")
+
+    def test_parallel_stage_with_overlapping_write_sets_fails_before_worker_start(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = Path(temp_dir) / "AutoFigure-Edit"
+            repo_root.mkdir()
+            profile = resolve_profile(repo_root)
+            backend = InspectingBackend()
+            plan = Plan(
+                mode="team",
+                reason="test",
+                workflow="feature",
+                repo_slug=profile.repo_slug,
+                stages=(
+                    Stage(
+                        stage_id="implement",
+                        execution="parallel",
+                        workers=(
+                            WorkerSpec("worker-a", "edit shared file"),
+                            WorkerSpec("worker-b", "also edit shared file"),
+                        ),
+                        objective="conflicting edits",
+                    ),
+                ),
+                wait_strategy="patient barrier wait",
+                replanning_rule="lead only",
+                work_packages=(
+                    WorkPackage(
+                        package_id="implement:worker-a",
+                        stage_id="implement",
+                        owner_role="worker-a",
+                        objective="edit a",
+                        write_set=("shared.txt",),
+                    ),
+                    WorkPackage(
+                        package_id="implement:worker-b",
+                        stage_id="implement",
+                        owner_role="worker-b",
+                        objective="edit b",
+                        write_set=("shared.txt",),
+                    ),
+                ),
+            )
+            result = SupervisorRuntime(backend=backend, state_root=Path(temp_dir) / "state").execute(
+                task="agent team conflicting work",
+                plan=plan,
+                profile=profile,
+            )
+            self.assertEqual(result.status, "failed")
+            self.assertFalse(backend.requests)
 
     def test_backend_exception_becomes_failed_worker_result(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

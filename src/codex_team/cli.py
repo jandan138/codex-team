@@ -191,7 +191,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     logs_parser.add_argument(
         "--kind",
-        choices=("events", "message", "stdout", "stderr", "result", "heartbeat", "heartbeat-history"),
+        choices=(
+            "events",
+            "message",
+            "stdout",
+            "stderr",
+            "result",
+            "heartbeat",
+            "heartbeat-history",
+            "context",
+            "handoff",
+            "validation-plan",
+            "validation-results",
+            "validation-log",
+        ),
         default="events",
         help="Log kind to print",
     )
@@ -536,7 +549,7 @@ def main() -> int:
             loaded = load_run(state_root, args.run_id)
             task = args.task or loaded.plan_record["task"]
             classification = classify_task(task, repo_slug=loaded.plan.repo_slug, force_team=loaded.plan.mode == "team")
-            plan = build_plan(classification)
+            plan = build_plan(classification, repo_root=loaded.repo_root, task=task)
             print(render_preview(plan))
             result = replan_run(
                 state_root=state_root,
@@ -669,7 +682,7 @@ def main() -> int:
             return 1
 
         classification = classify_task(args.task, repo_slug=profile.repo_slug, force_team=args.force_team)
-        plan = build_plan(classification)
+        plan = build_plan(classification, repo_root=profile.repo_root, task=args.task)
         print(render_preview(plan))
 
         if args.plan_only:

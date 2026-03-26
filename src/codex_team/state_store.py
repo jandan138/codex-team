@@ -34,6 +34,7 @@ class RunPaths:
     events_path: Path
     workers_dir: Path
     worktrees_dir: Path
+    handoff_dir: Path
 
 
 def create_run_paths(
@@ -47,12 +48,15 @@ def create_run_paths(
     root = build_run_root(state_root, repo_slug, run_id)
     workers_dir = root / "workers"
     worktrees_dir = root / "worktrees"
+    handoff_dir = root / "handoff"
     if reuse_existing and root.exists():
         workers_dir.mkdir(parents=True, exist_ok=True)
         worktrees_dir.mkdir(parents=True, exist_ok=True)
+        handoff_dir.mkdir(parents=True, exist_ok=True)
     else:
         workers_dir.mkdir(parents=True, exist_ok=False)
         worktrees_dir.mkdir(parents=True, exist_ok=False)
+        handoff_dir.mkdir(parents=True, exist_ok=False)
     return RunPaths(
         run_id=run_id,
         root=root,
@@ -61,6 +65,7 @@ def create_run_paths(
         events_path=root / "events.jsonl",
         workers_dir=workers_dir,
         worktrees_dir=worktrees_dir,
+        handoff_dir=handoff_dir,
     )
 
 
@@ -84,6 +89,14 @@ def normalize_summary(payload: Dict[str, object]) -> Dict[str, object]:
     payload.setdefault("job_id", "")
     payload.setdefault("supervisor_started_at", "")
     payload.setdefault("supervisor_exited_at", "")
+    payload.setdefault("one_shot_candidate", False)
+    payload.setdefault("one_shot_reason", "")
+    payload.setdefault("validation_required", False)
+    payload.setdefault("validation_status", "not_required")
+    payload.setdefault("validation_last_stage", "")
+    payload.setdefault("validation_results_path", "")
+    payload.setdefault("validation_plan_path", "")
+    payload.setdefault("validation_log_path", "")
     return payload
 
 

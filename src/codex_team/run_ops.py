@@ -71,6 +71,12 @@ def render_status(loaded: LoadedRun) -> str:
         f"Backend: {loaded.summary['backend']}",
         f"Run dir: {loaded.run_dir}",
     ]
+    lines.append(
+        "One-shot candidate: {state} ({reason})".format(
+            state="yes" if loaded.summary.get("one_shot_candidate") else "no",
+            reason=loaded.summary.get("one_shot_reason", "") or "n/a",
+        )
+    )
     parent_run_id = loaded.summary.get("parent_run_id", "")
     if parent_run_id:
         lines.append(f"Parent run: {parent_run_id}")
@@ -87,6 +93,10 @@ def render_status(loaded: LoadedRun) -> str:
         if loaded.summary.get("status") not in {"completed", "failed", "stalled", "cancelled", "abandoned"}:
             lines.append(f"Supervisor alive: {'yes' if is_pid_alive(int(supervisor_pid)) else 'no'}")
     lines.append(f"Replan required: {'yes' if loaded.summary.get('replan_required') else 'no'}")
+    lines.append(f"Validation required: {'yes' if loaded.summary.get('validation_required') else 'no'}")
+    lines.append(f"Validation status: {loaded.summary.get('validation_status', 'not_required')}")
+    if loaded.summary.get("validation_last_stage"):
+        lines.append(f"Validation stage: {loaded.summary.get('validation_last_stage')}")
     if loaded.summary.get("created_at"):
         lines.append(f"Created at: {loaded.summary.get('created_at')}")
     if loaded.summary.get("started_at"):
@@ -104,6 +114,20 @@ def render_status(loaded: LoadedRun) -> str:
     active_stage_id = loaded.summary.get("active_stage_id", "")
     if active_stage_id:
         lines.append(f"Active stage: {active_stage_id} [{loaded.summary.get('active_stage_execution', '')}]")
+    if loaded.plan.execution_spec.repo_areas:
+        lines.append(f"Repo areas: {', '.join(loaded.plan.execution_spec.repo_areas)}")
+    if loaded.plan.work_packages:
+        lines.append("Packages:")
+        for package in loaded.plan.work_packages:
+            lines.append(
+                "- {package_id}: {owner} read={read_set} write={write_set} depends_on={depends_on}".format(
+                    package_id=package.package_id,
+                    owner=package.owner_role,
+                    read_set=list(package.read_set),
+                    write_set=list(package.write_set),
+                    depends_on=list(package.depends_on),
+                )
+            )
     stage_results = loaded.summary.get("stage_results", [])
     if stage_results:
         lines.append("Stages:")
@@ -193,7 +217,7 @@ def replan_run(
     task = task_override or loaded.plan_record["task"]
     force_team = loaded.plan.mode == "team"
     classification = classify_task(task, repo_slug=loaded.plan.repo_slug, force_team=force_team)
-    plan = build_plan(classification)
+    plan = build_plan(classification, repo_root=loaded.repo_root, task=task)
     runtime = SupervisorRuntime(
         backend=backend,
         state_root=state_root,
@@ -224,6 +248,12 @@ def render_resume_preview(loaded: LoadedRun, start_stage_index: int) -> str:
         stages=tuple(remaining),
         wait_strategy=loaded.plan.wait_strategy,
         replanning_rule=loaded.plan.replanning_rule,
+        execution_spec=loaded.plan.execution_spec,
+        work_packages=tuple(
+            package
+            for package in loaded.plan.work_packages
+            if package.stage_id in {stage.stage_id for stage in remaining}
+        ),
     )
     lines = [render_preview(plan), f"Resume from stage index: {start_stage_index}"]
     return "\n".join(lines)
@@ -249,6 +279,23 @@ def render_worker_log(
     role: Optional[str] = None,
     kind: str = "message",
 ) -> str:
+    if kind in {"validation-plan", "validation-results", "validation-log"}:
+        name_map = {
+            "validation-plan": "validation_plan.json",
+            "validation-results": "validation_results.json",
+            "validation-log": "validation.log",
+        }
+        path = loaded.run_dir / name_map[kind]
+        if not path.exists():
+            raise FileNotFoundError(f"No {kind} log found at {path}")
+        return path.read_text(encoding="utf-8").rstrip()
+    if kind == "handoff":
+        if not stage_id:
+            raise ValueError("--stage is required when kind=handoff")
+        path = loaded.run_dir / "handoff" / f"{stage_id}.json"
+        if not path.exists():
+            raise FileNotFoundError(f"No handoff log found at {path}")
+        return path.read_text(encoding="utf-8").rstrip()
     worker_dir = resolve_worker_dir(loaded, stage_id=stage_id, role=role)
     name_map = {
         "stdout": "stdout.log",
@@ -257,6 +304,7 @@ def render_worker_log(
         "result": "result.json",
         "heartbeat": "heartbeat.json",
         "heartbeat-history": "heartbeat.jsonl",
+        "context": "context.json",
     }
     path = worker_dir / name_map[kind]
     if not path.exists():
