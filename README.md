@@ -205,3 +205,8 @@ Behavior:
   cleanup, heartbeat recovery, and queue/daemon mode
 - `docs/one-shot-sdd-plan.md`: roadmap for dynamic planning, ownership
   partitioning, structured handoff, and one-shot code-plus-test execution
+- `docs/runtime-proof-plan.md`: proof roadmap for hygiene, merge, failure,
+  recovery, and internal-alpha gating
+- `docs/proof-results.md`: latest successful real proof runs
+- `docs/runbooks/runtime-proof.md`: operator runbook for executing proofs
+- `docs/runbooks/internal-alpha.md`: internal-alpha release checklist

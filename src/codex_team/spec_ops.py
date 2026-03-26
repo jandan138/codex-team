@@ -11,6 +11,18 @@ from .contracts import ExecutionSpec, RepoScan
 SOURCE_HINTS = ("src", "app", "lib", "server", "backend", "frontend", "web")
 TEST_HINTS = ("tests", "test", "__tests__")
 DOC_HINTS = ("docs", "doc", "readme", "README")
+IGNORED_DIR_NAMES = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "node_modules",
+    "dist",
+    "build",
+}
+IGNORED_FILE_SUFFIXES = {".pyc", ".pyo"}
+IGNORED_FILE_NAMES = {".DS_Store"}
 CONFIG_NAMES = (
     "pyproject.toml",
     "package.json",
@@ -60,7 +72,11 @@ def build_execution_spec(classification: Classification, repo_root: Path | None,
 def scan_repository(repo_root: Path | None, task: str = "") -> RepoScan:
     if repo_root is None or not repo_root.exists():
         return RepoScan()
-    entries = [path.name for path in sorted(repo_root.iterdir()) if path.name != ".git"]
+    entries = [
+        path.name
+        for path in sorted(repo_root.iterdir())
+        if not _should_ignore_path(path)
+    ]
     source_paths = _collect_named_paths(repo_root, SOURCE_HINTS)
     test_paths = _collect_named_paths(repo_root, TEST_HINTS)
     doc_paths = _collect_named_paths(repo_root, DOC_HINTS)
@@ -79,7 +95,7 @@ def scan_repository(repo_root: Path | None, task: str = "") -> RepoScan:
 def _collect_named_paths(repo_root: Path, hints: Sequence[str]) -> tuple[str, ...]:
     results = []
     for path in sorted(repo_root.rglob("*")):
-        if ".git" in path.parts:
+        if _should_ignore_path(path):
             continue
         name = path.name.lower()
         if any(hint in name for hint in hints):
@@ -106,13 +122,23 @@ def _match_paths(repo_root: Path, task: str) -> tuple[str, ...]:
     tokens |= semantic_hints
     matches = []
     for path in sorted(repo_root.rglob("*")):
-        if ".git" in path.parts or path.is_dir():
+        if _should_ignore_path(path) or path.is_dir():
             continue
         relative = str(path.relative_to(repo_root))
         lowered = relative.lower()
         if any(token in lowered for token in tokens):
             matches.append(relative)
     return tuple(dict.fromkeys(matches))
+
+
+def _should_ignore_path(path: Path) -> bool:
+    if any(part in IGNORED_DIR_NAMES for part in path.parts):
+        return True
+    if path.name in IGNORED_FILE_NAMES:
+        return True
+    if path.suffix in IGNORED_FILE_SUFFIXES:
+        return True
+    return False
 
 
 def _select_repo_areas(repo_scan: RepoScan) -> tuple[str, ...]:

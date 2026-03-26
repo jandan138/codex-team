@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import queue
 import subprocess
@@ -296,6 +297,7 @@ class CodexExecWorkerBackend:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         stdout_queue: "queue.Queue[Tuple[str, str]]" = queue.Queue()
         stderr_queue: "queue.Queue[Tuple[str, str]]" = queue.Queue()

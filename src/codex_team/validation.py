@@ -85,7 +85,7 @@ def run_validation(
             capture_output=True,
             text=True,
             check=False,
-            env=dict(os.environ),
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         passed = completed.returncode == 0
         all_passed = all_passed and passed
