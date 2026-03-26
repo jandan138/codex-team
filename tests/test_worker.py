@@ -1,16 +1,32 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import stat
 import tempfile
 import textwrap
+import time
 import unittest
 
 from codex_team.contracts import Plan, Stage, WorkerSpec
+from codex_team.process_ops import is_pid_alive
 from codex_team.worker import CodexExecWorkerBackend, WorkerRequest, build_worker_prompt
 
 
 class WorkerBackendTests(unittest.TestCase):
+    def test_is_pid_alive_treats_zombie_as_dead(self) -> None:
+        process = subprocess.Popen(["/bin/sh", "-c", "exit 0"])
+        try:
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if process.poll() is not None:
+                    break
+                time.sleep(0.01)
+            self.assertIsNotNone(process.poll())
+            self.assertFalse(is_pid_alive(process.pid))
+        finally:
+            process.wait(timeout=1.0)
+
     def test_codex_exec_backend_runs_fake_codex_binary(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp = Path(temp_dir)

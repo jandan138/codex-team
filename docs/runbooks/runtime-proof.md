@@ -11,6 +11,10 @@ Use the proof runner:
 python3 scripts/run_runtime_proofs.py write-merge
 python3 scripts/run_runtime_proofs.py validation-fail
 python3 scripts/run_runtime_proofs.py recovery
+python3 scripts/run_runtime_proofs.py merge-conflict
+python3 scripts/run_runtime_proofs.py daemon-queue
+python3 scripts/run_runtime_proofs.py cross-repo
+python3 scripts/run_runtime_proofs.py soak
 python3 scripts/run_runtime_proofs.py all
 ```
 
@@ -67,6 +71,55 @@ Success criteria:
 - the fixture is corrected
 - `resume` produces a new completed run
 - the recovered run records parent linkage
+
+## Merge-conflict proof
+
+Goal:
+
+- prove overlapping real write artifacts are reported and blocked safely
+
+Success criteria:
+
+- merge plan is not safe to apply
+- merge report is written
+- `apply-safe` refuses the merge
+
+## Daemon and queue proof
+
+Goal:
+
+- prove daemon-backed detached submission, queue ordering, cancellation, and
+  restart behavior remain inspectable
+
+Success criteria:
+
+- one detached queued run completes
+- a second queued run can be cancelled
+- daemon restart does not lose the active job state
+
+## Cross-repository proof
+
+Goal:
+
+- prove planner and runtime behavior remain stable across multiple repository
+  shapes
+
+Success criteria:
+
+- at least three repository fixture classes run successfully
+- proof results record repo areas and validation behavior for each fixture
+
+## Soak proof
+
+Goal:
+
+- prove repeated proof runs do not degrade runtime stability
+
+Success criteria:
+
+- the proof sequence completes
+- statuses are recorded for each component proof
+- artifact counts remain inspectable
 
 ## Operator notes
 

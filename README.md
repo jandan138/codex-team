@@ -199,6 +199,7 @@ Behavior:
 
 ## Documents
 
+- `docs/getting-started.md`: beginner-friendly installation and usage guide
 - `docs/process-spec.md`: system behavior and execution contract
 - `docs/plan-schema.md`: first-pass plan structure
 - `docs/runtime-platform-plan.md`: fully landed roadmap for merge recovery,
@@ -207,6 +208,9 @@ Behavior:
   partitioning, structured handoff, and one-shot code-plus-test execution
 - `docs/runtime-proof-plan.md`: proof roadmap for hygiene, merge, failure,
   recovery, and internal-alpha gating
+- `docs/runtime-beta-proof-plan.md`: next-stage proof roadmap for merge
+  conflicts, daemon behavior, cross-repo confidence, soak, and beta gating
 - `docs/proof-results.md`: latest successful real proof runs
 - `docs/runbooks/runtime-proof.md`: operator runbook for executing proofs
 - `docs/runbooks/internal-alpha.md`: internal-alpha release checklist
+- `docs/runbooks/beta-gate.md`: beta release checklist
