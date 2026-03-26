@@ -5,6 +5,36 @@
 It exists to provide a stricter, Claude-Code-like team workflow without modifying the
 target repository and without replacing the native `codex` command.
 
+## At A Glance
+
+`codex-team` is for teams that want native `codex` execution with a more
+structured runtime:
+
+- planner-first team mode instead of ad hoc multi-agent behavior
+- persisted runs with `status`, `watch`, `logs`, `resume`, and `replan`
+- worktree isolation and merge artifacts for write tasks
+- runtime validation gates before a run can be treated as complete
+- queue and daemon support for detached or background execution
+
+Current readiness:
+
+- internal-alpha gate: satisfied
+- beta-proof gate: satisfied
+- latest proof evidence: see `docs/proof-results.md`
+
+If you are new to the project, start with `docs/getting-started.md`.
+
+## What It Does
+
+At a high level, `codex-team` keeps native `codex` as the execution engine and
+adds:
+
+1. task classification into single-agent or team mode
+2. stage-graph planning before execution
+3. per-worker workspace isolation
+4. structured handoff and runtime context persistence
+5. validation, merge, recovery, and proof tooling
+
 ## Current scope
 
 This repository currently implements the process specification layer and the
@@ -200,6 +230,7 @@ Behavior:
 ## Documents
 
 - `docs/getting-started.md`: beginner-friendly installation and usage guide
+- `docs/changelog.md`: PR-style summary of the major implementation milestones
 - `docs/process-spec.md`: system behavior and execution contract
 - `docs/plan-schema.md`: first-pass plan structure
 - `docs/runtime-platform-plan.md`: fully landed roadmap for merge recovery,
